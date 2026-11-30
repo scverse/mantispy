@@ -18,7 +18,7 @@ from mantispy._core.frames import as_frame, categorize_metadata
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import stamp
 from mantispy.io._cellprofiler import IDENTITY_GROUPS
-from mantispy.io._cp_links import Omissions, carriers, link_edges
+from mantispy.io._cp_links import ChannelFilter, Omissions, carriers, link_edges
 
 #: The statistics a child's features are rolled into its root with; ``count`` is the number of children.
 STATISTICS = ("count", "mean", "median", "std")
@@ -309,6 +309,7 @@ def combine(
     strict: bool = False,
     omissions: Omissions | None = None,
     score: str | None = None,
+    exclude: ChannelFilter | None = None,
 ) -> AnnData:
     """One table per `root` object: compartments and ancestors joined, and children rolled up with `func` when it is given.
 
@@ -323,6 +324,9 @@ def combine(
     for child, parents in (relations or {}).items():
         links.setdefault(child, {}).update(parents)
     skipped = set(carriers(links, {name: t.n_vars > 0 for name, t in tables.items()}))
+    # After the carriers are known: a child left without a feature still has a count.
+    if exclude is not None:
+        tables = {name: exclude.apply(table) for name, table in tables.items()}
     if root not in tables:
         raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables, links)}")
     edges = [

@@ -8,9 +8,12 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 import pandas as pd
+from anndata import AnnData
 
+from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 
 #: What a link from a child table to a parent object means.
@@ -181,6 +184,36 @@ def link_edges(links: Mapping[str, Mapping[str, str]]) -> Sequence[tuple[str, st
         for parent, kind in parents.items()
         if kind != "carrier"
     )
+
+
+class ChannelFilter:
+    """The features to leave out by channel: names or globs, gathered over a read which of them matched."""
+
+    def __init__(self, patterns: str | Sequence[str] = ()) -> None:
+        self.patterns = [patterns] if isinstance(patterns, str) else list(patterns)
+        self.matched: set[str] = set()
+
+    def apply(self, adata: AnnData) -> AnnData:
+        """`adata` without the features measured in a matching channel, alone or as one of a pair."""
+        if not self.patterns:
+            return adata
+        channels = as_frame(adata.var)["channel"]
+        dropped: set[str] = set()
+        for value in channels.dropna().unique():
+            hits = [p for p in self.patterns if any(fnmatchcase(name, p) for name in str(value).split("|"))]
+            self.matched.update(hits)
+            if hits:
+                dropped.add(value)
+        return adata[:, ~channels.isin(dropped).to_numpy()].copy() if dropped else adata
+
+    def check(self) -> None:
+        """Refuse a pattern no channel of the read matched.
+
+        Raises:
+            ValueError: A pattern matched no channel.
+        """
+        if unmatched := [pattern for pattern in self.patterns if pattern not in self.matched]:
+            raise ValueError(f"exclude_channels: no feature was measured in a channel matching {unmatched}")
 
 
 @dataclass

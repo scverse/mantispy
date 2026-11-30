@@ -824,3 +824,51 @@ def test_several_image_only_exports_stream_into_one_table(tmp_path):
         adata.n_obs == len(adata.uns["mantispy"]["image_table"]) == 2 * len(pd.read_csv(sites[0] / "MyExpt_Image.csv"))
     )
     assert adata.uns["mantispy"]["resolution"] == "aggregate"
+
+
+# --- leaving out channels -----------------------------------------------------
+
+SEQUENCING = ["Cycle*", "Barcodes_*", "Masked*", "CellOutlineImage"]
+
+
+def test_excluded_channels_leave_x_with_every_pair_they_are_in():
+    everything = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", aggregate="count")
+    adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", aggregate="count", exclude_channels=SEQUENCING)
+
+    assert "Cells_Correlation_K_Cycle01_DAPI_ConA" in everything.var_names
+    assert "Cells_Correlation_K_Cycle01_DAPI_ConA" not in adata.var_names
+    left = {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    assert "ConA" in left and not [
+        name for name in left if name.startswith(("Cycle", "Barcodes_", "Masked", "CellOut"))
+    ]
+    np.testing.assert_array_equal(adata.X, everything[:, adata.var_names].X)
+    pd.testing.assert_frame_equal(adata.obs, everything.obs)
+
+
+def test_a_child_whose_every_feature_is_excluded_keeps_its_count():
+    """Every feature of BarcodeFoci is measured in a sequencing image, and a table without features reads as a link carrier."""
+    adata = mt.io.read_cellprofiler(
+        EXPORTS / "periscope_site21", aggregate=("count", "mean"), exclude_channels=SEQUENCING
+    )
+    assert "BarcodeFoci_count" in adata.var_names
+    assert not [name for name in adata.var_names if name.startswith("BarcodeFoci_Intensity_")]
+
+
+def test_an_excluded_channel_no_feature_has_is_refused():
+    with pytest.raises(ValueError, match=r"\['Cylce\*'\]"):
+        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", exclude_channels=["ConA", "Cylce*"])
+
+
+def test_an_excluded_channel_needs_a_feature_in_one_export_only(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    path = sites[1] / "MyExpt_Cells.csv"
+    cells = pd.read_csv(path)
+    channel = mt.io.read_cellprofiler(sites[0]).var["channel"].dropna().iloc[0].split("|")[0]
+    for table in sites[1].glob("MyExpt_*.csv"):
+        frame = pd.read_csv(table)
+        frame[[c for c in frame.columns if f"_{channel}" not in c]].to_csv(table, index=False)
+    assert len(pd.read_csv(path).columns) < len(cells.columns)
+    adata = mt.io.read_cellprofiler(sites, exclude_channels=[channel])
+    assert channel not in {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    with pytest.raises(ValueError, match="Nope"):
+        mt.io.read_cellprofiler(sites, exclude_channels=["Nope"])
