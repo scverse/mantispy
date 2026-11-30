@@ -476,6 +476,22 @@ def test_a_platemap_joins_a_rowless_well():
     assert set(adata.obs["Metadata_Perturbation"]) == {"library"}
 
 
+def test_a_channel_measured_only_by_colocalization_is_read_whole():
+    """PERISCOPE correlates Cycle01_DAPI with each stain but measures no intensity in it, so no MeanIntensity column names it."""
+    adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21")
+    var = adata.var.loc["Cells_Correlation_K_Cycle01_DAPI_ConA"]
+    assert (var["feature"], var["channel"]) == ("K", "Cycle01_DAPI|ConA")
+
+
+def test_the_file_names_of_uncorrected_images_are_not_channels():
+    """A pipeline loads OrigDNA and measures the corrected image as DNA; only the measured name is a channel."""
+    from mantispy.io._cellprofiler import infer_channels
+
+    image = pd.DataFrame(columns=["FileName_OrigDNA", "FileName_IllumDNA", "FileName_CellOutlines", "FileName_Area"])
+    features = ["Cells_Intensity_MeanIntensity_DNA", "Cells_Correlation_K_DNA_ER", "Cells_AreaShape_Area"]
+    assert infer_channels(image, features) == ["DNA"]
+
+
 # --- rolling children into their root ----------------------------------------
 
 
