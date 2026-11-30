@@ -485,6 +485,7 @@ def read_cellprofiler(
 
     Several exports, such as the one directory per site a pooled screen writes, are read one at a time and stacked.
     Each gives the same columns: a column one export lacks, such as the roll-up of an object it found none of, is a count of 0 there and missing otherwise.
+    The count is missing too, with one warning or, with `strict`, an error, when the image table does not count 0 of them, as a table that was not exported leaves it.
     An export of image measurements only adds its images to the image table and no row.
     Without plate, well or site metadata the directory name enters ``Metadata_ImageID``, so the images of different runs never share one; two exports holding the same image raise.
 

@@ -672,6 +672,8 @@ def _site(tmp_path, name, *, site, children=True, source="beginner"):
         image = image.drop(columns=["Metadata_Plate", "Metadata_Well", "Metadata_Site"])
     else:
         image["Metadata_Site"] = site
+    if not children:
+        image["Count_Nucleoli"] = 0
     image.to_csv(path, index=False)
     if not children:
         for table in ("MyExpt_Nucleoli.csv", "MyExpt_NucleoliChildObjects.csv"):
@@ -693,6 +695,47 @@ def test_several_exports_stack_and_a_site_without_children_counts_zero(tmp_path)
     assert not [name for name in adata.var_names if "_Mean_Nucleoli_" in name]
     assert len(adata.uns["mantispy"]["image_table"]) == 2 * len(one.uns["mantispy"]["image_table"])
     assert validate(adata).ok, validate(adata).errors
+
+
+@pytest.mark.parametrize("truncated", [False, True], ids=["no file", "header only"])
+def test_a_site_whose_counted_children_have_no_table_is_missing_not_zero(tmp_path, caplog, truncated):
+    """The image table counts nucleoli the export does not hold, so 0 nucleoli would be made up."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    for table in ("MyExpt_Nucleoli.csv", "MyExpt_NucleoliChildObjects.csv"):
+        if truncated:
+            pd.read_csv(sites[1] / table).iloc[:0].to_csv(sites[1] / table, index=False)
+        else:
+            (sites[1] / table).unlink()
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        adata = mt.io.read_cellprofiler(sites, aggregate=("count", "mean"))
+
+    second = adata.obs_names.str.startswith("s2:")
+    assert np.isnan(adata[second, "Nucleoli_count"].X).all()
+    assert not np.isnan(adata[~second, "Nucleoli_count"].X).any()
+    assert sum("Nucleoli" in r.getMessage() and "['s2']" in r.getMessage() for r in caplog.records) == 1
+    with pytest.raises(ValueError, match=r"Nucleoli.*\['s2'\]"):
+        mt.io.read_cellprofiler(sites, aggregate=("count", "mean"), strict=True)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["eager", "out"])
+def test_barcode_calls_of_a_site_without_its_foci_table_are_missing(tmp_path, stream):
+    """The number of distinct barcodes is an integer, so it cannot hold NaN and was filled with 0."""
+    sites = []
+    for site in (21, 22):
+        sites.append(tmp_path / f"s{site}")
+        shutil.copytree(EXPORTS / "periscope_site21", sites[-1])
+        image = pd.read_csv(sites[-1] / "Image.csv").assign(Metadata_Site=site)
+        image.to_csv(sites[-1] / "Image.csv", index=False)
+    (sites[1] / "Foci.csv").unlink()
+    out = {"out": tmp_path / "cells.h5ad"} if stream else {}
+    adata = mt.io.read_cellprofiler(sites, aggregate="count", **out)
+
+    column = "Foci_Barcode_MatchedTo_Barcode_n_distinct"
+    second = adata.obs_names.str.startswith("s22:")
+    assert adata.obs.loc[second, column].isna().all()
+    assert adata.obs.loc[~second, column].notna().all()
+    X = np.asarray(adata[:, "Foci_count"].X.compute() if stream else adata[:, "Foci_count"].X).ravel()
+    assert np.isnan(X[second]).all() and not np.isnan(X[~second]).any()
 
 
 def test_several_exports_warn_once_for_the_read_and_name_the_possible_roots(tmp_path, caplog):
