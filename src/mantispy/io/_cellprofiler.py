@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from mantispy._core.features import CHANNEL_BEARING_GROUPS
 from mantispy._core.logging import get_logger
 from mantispy._core.schema import make_image_id
 
@@ -35,6 +36,10 @@ def export_prefix(path: Path) -> str | None:
     return prefixes[0] if prefixes else None
 
 
+#: What follows the feature word of a channel-bearing group: ``Cycle01_DAPI_ConA`` of ``Cells_Correlation_K_Cycle01_DAPI_ConA``.
+_CHANNEL_TAIL_RE = re.compile(rf"(?:^|_)(?:{'|'.join(sorted(CHANNEL_BEARING_GROUPS))})_[^_]+_(.+)$")
+
+
 def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[str]:
     """Channel names, taken from the features and otherwise from the ``FileName_<channel>`` columns.
 
@@ -46,16 +51,18 @@ def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[st
         features: The feature columns of the export.
 
     Returns:
-        The channels the features were measured in, sorted.
+        The channels the features were measured in, sorted: those with an intensity feature, and the ``FileName_`` names another channel-bearing feature carries.
         Without an intensity feature, the names the ``FileName_`` or ``Image_FileName_`` columns carry, with the ``Orig`` and ``Illum`` prefixes stripped and saved outlines left out.
         An empty list when neither is present, in which case the parser infers the channels from the feature names instead.
     """
     measured = {
         name.split("_Intensity_MeanIntensity_", 1)[1] for name in features if "_Intensity_MeanIntensity_" in name
     }
-    if measured:
-        return sorted(measured)
     names = {match.group(1) for match in map(_FILENAME_RE.match, image.columns) if match}
+    if measured:
+        # A pipeline can measure a channel by colocalization only; its image's file name then says where its name ends.
+        tails = [f"_{match[1]}_" for feature in features if (match := _CHANNEL_TAIL_RE.search(feature))]
+        return sorted(measured | {name for name in names - measured if any(f"_{name}_" in tail for tail in tails)})
     return sorted({name.removeprefix("Orig").removeprefix("Illum") for name in names if not name.endswith("Outlines")})
 
 
