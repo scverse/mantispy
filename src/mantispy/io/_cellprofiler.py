@@ -7,6 +7,7 @@ Each object table keeps its links to other objects as ``Metadata_<Parent>ObjectN
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,14 +16,14 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from mantispy._core.features import parse_feature_names
+from mantispy._core.features import CHANNEL_BEARING_GROUPS, parse_feature_names
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.plate import normalize_wells
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import make_image_id
 from mantispy.io._cp_export import SQLITE_SUFFIXES, RawExport, export_prefix, extract_csv, extract_sqlite
-from mantispy.io._cp_links import Omissions, carriers, classify, unexplained_message
+from mantispy.io._cp_links import ChannelFilter, Omissions, carriers, classify, unexplained_message
 
 __all__ = ["export_prefix", "read_cellprofiler", "read_cellprofiler_csv", "read_cellprofiler_sqlite"]
 
@@ -42,6 +43,10 @@ IDENTITY_GROUPS = ("Barcode",)
 _IDENTITY = ("Metadata_Plate", "Metadata_Well", "Metadata_Site")
 
 
+#: What follows the feature word of a channel-bearing group: ``Cycle01_DAPI_ConA`` of ``Cells_Correlation_K_Cycle01_DAPI_ConA``.
+_CHANNEL_TAIL_RE = re.compile(rf"(?:^|_)(?:{'|'.join(sorted(CHANNEL_BEARING_GROUPS))})_[^_]+_(.+)$")
+
+
 def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[str]:
     """Channel names, taken from the features and otherwise from the ``FileName_<channel>`` columns.
 
@@ -53,20 +58,22 @@ def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[st
         features: The feature columns of the export.
 
     Returns:
-        The channels the features were measured in, sorted.
+        The channels the features were measured in, sorted: those with an intensity feature, and the ``FileName_`` names another channel-bearing feature carries.
         Without an intensity feature, the names the ``FileName_`` or ``Image_FileName_`` columns carry, with the ``Orig`` and ``Illum`` prefixes stripped and saved outlines left out.
         An empty list when neither is present, in which case the parser infers the channels from the feature names instead.
     """
     measured = {
         name.split("_Intensity_MeanIntensity_", 1)[1] for name in features if "_Intensity_MeanIntensity_" in name
     }
-    if measured:
-        return sorted(measured)
     names = {
         column.removeprefix("Image_").removeprefix("FileName_")
         for column in image.columns
         if column.removeprefix("Image_").startswith("FileName_")
     }
+    if measured:
+        # A pipeline can measure a channel by colocalization only; its image's file name then says where its name ends.
+        tails = [f"_{match[1]}_" for feature in features if (match := _CHANNEL_TAIL_RE.search(feature))]
+        return sorted(measured | {name for name in names - measured if any(f"_{name}_" in tail for tail in tails)})
     return sorted({name.removeprefix("Orig").removeprefix("Illum") for name in names if not name.endswith("Outlines")})
 
 
@@ -435,15 +442,16 @@ def _profile(
     index_columns: Sequence[str] | None,
     score: str | None = None,
     omissions: Omissions | None = None,
+    exclude: ChannelFilter | None = None,
 ) -> AnnData:
     """One export's tables as one profile: the image-only table without bookkeeping, or every root with its objects joined and rolled up."""
     from mantispy.tl._aggregate_objects import combine, profile_obs
 
     if list(tables) == ["Image"]:
-        adata = tables["Image"]
+        adata = tables["Image"] if exclude is None else exclude.apply(tables["Image"])
         adata.obs = profile_obs(as_frame(adata.obs), "Image")
     else:
-        adata = combine(tables, root, func=func, strict=strict, omissions=omissions, score=score)
+        adata = combine(tables, root, func=func, strict=strict, omissions=omissions, score=score, exclude=exclude)
     return _index(adata, platemap=platemap, index_columns=index_columns)
 
 
@@ -528,6 +536,7 @@ def read_cellprofiler(
     platemap: str | Path | pd.DataFrame | None = None,
     index_columns: Sequence[str] | None = None,
     channels: Sequence[str] | None = None,
+    exclude_channels: str | Sequence[str] = (),
     sentinels: float | Collection[float] | None = None,
     relations: Mapping[str, Mapping[str, str]] | None = None,
     files: Mapping[str, str | Path] | None = None,
@@ -549,6 +558,7 @@ def read_cellprofiler(
 
     Several exports, such as the one directory per site a pooled screen writes, are read one at a time and stacked.
     Each gives the same columns: a column one export lacks, such as the roll-up of an object it found none of, is a count of 0 there and missing otherwise.
+    The count is missing too, with one warning or, with `strict`, an error, when the image table does not count 0 of them, as a table that was not exported leaves it.
     An export of image measurements only adds its images to the image table and no row.
     Without plate, well or site metadata the directory name enters ``Metadata_ImageID``, so the images of different runs never share one; two exports holding the same image raise.
 
@@ -561,6 +571,8 @@ def read_cellprofiler(
             Without them the index is the row number, after the directory name and ``:`` when `path` is a list.
         channels: Channel vocabulary passed to the feature-name parser.
             Read from the image table's ``FileName_`` columns and the intensity features when omitted.
+        exclude_channels: Channels whose features are left out before any roll-up, by name or glob, for example ``["Cycle*", "Barcodes_*"]`` for the sequencing images of a pooled screen.
+            A feature of two channels is left out when either matches; counts and shapes have no channel and stay.
         sentinels: Values in the feature matrix that stand for missing, replaced with NaN before any statistic is taken.
         relations: What a link means, by child and then by parent, as for :func:`read_cellprofiler_csv`.
         files: Object tables under custom file names, by object name, for a spreadsheet export.
@@ -579,7 +591,7 @@ def read_cellprofiler(
     Raises:
         FileNotFoundError: `path` is not a CellProfiler export, a path of a list is not one and `skip_non_exports` is not set, or a gallery source holds no analysis of its plate.
         ImportError: `out` is given and dask is not installed, or `path` is an ``ExportForSpatialData`` export and spatialdata is not installed.
-        ValueError: `path` is an ``ExportForSpatialData`` export given with `root` other than ``"Cells"``, with `aggregate`, with `out` or in a list, a gallery source of several plates or in a list, there is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, `aggregate` names an unknown statistic, or two exports hold the same image.
+        ValueError: `path` is an ``ExportForSpatialData`` export given with `root` other than ``"Cells"``, with `aggregate`, with `out` or in a list, a gallery source of several plates or in a list, there is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, `aggregate` names an unknown statistic, a pattern of `exclude_channels` matches no channel, or two exports hold the same image.
 
     Examples:
         >>> import mantispy as mt
@@ -587,7 +599,7 @@ def read_cellprofiler(
         >>> cells = mt.io.read_cellprofiler("analysis/", aggregate=("count", "mean"))  # doctest: +SKIP
         >>> sites = sorted(Path("analysis").glob("CP257A-Well1-*"))  # doctest: +SKIP
         >>> cells = mt.io.read_cellprofiler(
-        ...     sites, aggregate="mean", skip_non_exports=True, out="well1.h5ad"
+        ...     sites, aggregate=("count", "mean"), skip_non_exports=True, out="well1.h5ad"
         ... )  # doctest: +SKIP
     """
     from mantispy.io._cp_directories import read_directories
@@ -597,13 +609,22 @@ def read_cellprofiler(
     func = statistics(aggregate) if aggregate is not None else None
     if score is not None and func is None:
         raise ValueError("score= summarises the children rolled up with aggregate=; pass aggregate= as well")
-    params = {"root": root, "aggregate": func, "channels": channels, "strict": strict, "score": score}
+    exclude = ChannelFilter(exclude_channels)
+    params = {
+        "root": root,
+        "aggregate": func,
+        "channels": channels,
+        "strict": strict,
+        "score": score,
+        "exclude_channels": exclude.patterns,
+    }
     read: dict[str, Any] = {"files": files, "relations": relations, "channels": channels, "sentinels": sentinels}
     profile: dict[str, Any] = {
         "root": root,
         "func": func,
         "strict": strict,
         "score": score,
+        "exclude": exclude,
         "platemap": platemap,
         "index_columns": index_columns,
     }
@@ -621,6 +642,7 @@ def read_cellprofiler(
         kind = _kind(path)
         tables = _read_tables(path, kind, root=root, **read)
         adata = _profile(tables, **profile)
+        exclude.check()
         if not adata.n_vars:
             _warn_featureless(root if list(tables) != ["Image"] else None, kind)
         record_params(adata, "read_cellprofiler", {"path": str(path), **params})

@@ -22,22 +22,52 @@ from mantispy.io._cellprofiler import _kind, _profile, _read_tables
 from mantispy.io._cp_links import Omissions
 
 
-def _conform(adata: AnnData, var: pd.DataFrame, dtypes: Mapping[str, Any]) -> AnnData:
+def _rolled_objects(var: pd.DataFrame) -> set[str]:
+    """The objects rolled up into the root in `var`."""
+    return set(var.loc[var["aggregation"].notna(), "object"]) if "aggregation" in var else set()
+
+
+def _counted_without_table(part: AnnData, rolled: set[str]) -> set[str]:
+    """The `rolled` objects `part` holds no roll-up of although its image table does not count 0 of them."""
+    images = part.uns["mantispy"]["image_table"]
+    return {
+        name
+        for name in rolled - _rolled_objects(as_frame(part.var))
+        if f"Count_{name}" not in images or (images[f"Count_{name}"] != 0).any()
+    }
+
+
+def _owner(column: str, objects: set[str]) -> str | None:
+    """The object of `objects` an ``obs`` column belongs to, the longest name first (``Foci_NonCellEdge`` before ``Foci``)."""
+    return max((name for name in objects if column.startswith(f"{name}_")), key=len, default=None)
+
+
+def _conform(
+    adata: AnnData, var: pd.DataFrame, dtypes: Mapping[str, Any], rolled: set[str], absent: set[str]
+) -> AnnData:
     """`adata` with the features of `var` and the ``obs`` columns of `dtypes`, in their order.
 
     A roll-up count it lacks is 0, as is an integer ``obs`` column such as the number of distinct barcodes; any other is missing.
+    Everything of the objects in `absent` is missing, as their table was not exported.
     """
     columns = adata.var_names.get_indexer(var.index)
     counts = (var["aggregation"] == "count").to_numpy() if "aggregation" in var else np.zeros(len(var), dtype=bool)
+    counts = counts & ~var["object"].isin(absent).to_numpy()
     X = np.where(counts, 0.0, np.nan)[None, :].repeat(adata.n_obs, axis=0)
     X[:, columns >= 0] = get_matrix(adata)[:, columns[columns >= 0]]
     obs = as_frame(adata.obs)
     added = {
-        column: pd.Series(0 if pd.api.types.is_integer_dtype(dtype) else None, index=obs.index, dtype=dtype)
+        column: pd.Series(
+            0 if pd.api.types.is_integer_dtype(dtype) and _owner(column, rolled) not in absent else None,
+            index=obs.index,
+            dtype=dtype,
+        )
         for column, dtype in dtypes.items()
         if column not in obs
     }
     obs = pd.concat([obs, pd.DataFrame(added, index=obs.index)], axis=1)[list(dtypes)]
+    nullable = {column: dtype for column, dtype in dtypes.items() if isinstance(dtype, pd.Int64Dtype)}
+    obs = obs.astype(nullable)
     return AnnData(X=X, obs=obs, var=var, uns=adata.uns)
 
 
@@ -85,6 +115,7 @@ def read_directories(
     parts: list[AnnData] = []
     image_only: list[AnnData] = []
     without_root: list[str] = []
+    sources: list[str] = []
     candidates: set[str] = set()
     # What every export leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
@@ -122,7 +153,9 @@ def read_directories(
                     # Only the annotation is kept; the matrix is on disk.
                     part = AnnData(obs=as_frame(part.obs), var=as_frame(part.var), uns=part.uns)
                 parts.append(part)
+                sources.append(path.name)
         omissions.log()
+        profile["exclude"].check()
         if without_root and (parts or image_only):
             log.warning("found no %s in %s; their images are in uns['mantispy']['image_table']", root, without_root)
         if parts and image_only:
@@ -146,9 +179,19 @@ def read_directories(
         variables = [as_frame(part.var) for part in parts]
         var = pd.concat(variables)
         var = var.loc[~var.index.duplicated()]
+        rolled = _rolled_objects(var)
+        absent = [_counted_without_table(part, rolled) for part in parts]
+        if any(absent):
+            gaps = "; ".join(
+                f"{name} in {[source for source, names in zip(sources, absent, strict=True) if name in names]}"
+                for name in sorted(set().union(*absent))
+            )
+            message = f"the image table counts objects whose table is not in the export: {gaps}"
+            if profile["strict"]:
+                raise ValueError(f"{message}; pass strict=False to give them NaN")
+            log.warning("%s; their roll-ups are NaN there", message)
         # An export without a child keeps CellProfiler's own means of it, which the roll-up replaces in the others.
         if "aggregation" in var:
-            rolled = var.loc[var["aggregation"].notna(), "object"].unique()
             means = tuple(f"{owner}_Mean_{child}_" for owner in var["object"].dropna().unique() for child in rolled)
             var = var.loc[~var.index.str.startswith(means)]
         var = categorical_annotation(var.copy(), variables)
@@ -156,15 +199,23 @@ def read_directories(
         for part in parts:
             for column, dtype in as_frame(part.obs).dtypes.items():
                 dtypes.setdefault(str(column), dtype)
+        # A column some export cannot fill holds missing values, which a plain integer cannot.
+        for column, dtype in dtypes.items():
+            if pd.api.types.is_integer_dtype(dtype) and _owner(column, rolled) in set().union(*absent):
+                dtypes[column] = pd.Int64Dtype()
         shell = AnnData(uns={"mantispy": {**parts[0].uns["mantispy"], "image_table": pd.concat(images)}})
         record_params(shell, "read_cellprofiler", {"path": [str(path) for path in kinds], **params})
         if target is None:
-            result = ad.concat([_conform(part, var, dtypes) for part in parts], join="inner", merge="same")
+            result = ad.concat(
+                [_conform(part, var, dtypes, rolled, gap) for part, gap in zip(parts, absent, strict=True)],
+                join="inner",
+                merge="same",
+            )
             result.uns = shell.uns
             return result
-        for part, file in zip(parts, files, strict=True):
-            if list(part.var_names) != list(var.index) or list(part.obs.columns) != list(dtypes):
-                _conform(ad.read_h5ad(file), var, dtypes).write_h5ad(file)
+        for part, file, gap in zip(parts, files, absent, strict=True):
+            if list(part.var_names) != list(var.index) or list(part.obs.columns) != list(dtypes) or any(absent):
+                _conform(ad.read_h5ad(file), var, dtypes, rolled, gap).write_h5ad(file)
         return _write(files, target, var, dict(shell.uns))
 
 
