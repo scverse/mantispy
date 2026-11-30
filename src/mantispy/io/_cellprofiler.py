@@ -633,7 +633,8 @@ def read_cellprofiler(
         if layout == "gallery":
             path = _gallery_sites(Path(path))
         elif layout == "zarr" and out is None:
-            adata = _spatial_profile(Path(path), root=root, func=func)
+            adata = exclude.apply(_spatial_profile(Path(path), root=root, func=func))
+            exclude.check()
             adata = _index(adata, platemap=platemap, index_columns=index_columns)
             record_params(adata, "read_cellprofiler", {"path": str(path), **params})
             return adata

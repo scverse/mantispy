@@ -302,6 +302,21 @@ def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, ma
         mt.io.read_cellprofiler(export.parent)
 
 
+def test_the_export_route_leaves_out_excluded_channels(export):
+    for path in export.rglob("*.h5ad"):
+        table = ad.read_h5ad(path)
+        table.var["channel"] = pd.Categorical(["DNA|ER", *[None] * (table.n_vars - 1)])
+        table.write_h5ad(path)
+    everything = mt.io.read_cellprofiler(export)
+    assert everything.var["channel"].dropna().to_list() == ["DNA|ER"]
+    channel = "DNA"
+    adata = mt.io.read_cellprofiler(export, exclude_channels=channel)
+    assert 0 < adata.n_vars < everything.n_vars
+    assert channel not in {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    with pytest.raises(ValueError, match="Nope"):
+        mt.io.read_cellprofiler(export, exclude_channels="Nope")
+
+
 def test_read_cellprofiler_of_a_gallery_of_several_plates_names_them(gallery: Path) -> None:
     with pytest.raises(ValueError, match=r"holds 2 plates.*read_cellprofiler_gallery"):
         mt.io.read_cellprofiler(gallery)
