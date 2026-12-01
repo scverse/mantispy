@@ -507,8 +507,8 @@ def read_cellprofiler(
             Without them the index is the row number, after the directory name and ``:`` when `path` is a list.
         channels: Channel vocabulary passed to the feature-name parser.
             Read from the image table's ``FileName_`` columns and the intensity features when omitted.
-        exclude_channels: Channels whose features are left out before any roll-up, by name or glob, for example ``["Cycle*", "Barcodes_*"]`` for the sequencing images of a pooled screen.
-            A feature of two channels is left out when either matches; counts and shapes have no channel and stay.
+        exclude_channels: Channels whose features are left out before any roll-up, by name or case-sensitive glob over the whole name, for example ``["Cycle*", "Barcodes_*", "Masked*", "CellOutlineImage"]`` for the sequencing images of PERISCOPE.
+            A feature of two channels is left out when either matches; a feature without a channel in ``var`` stays, such as a count, a shape, or a measurement of an image the parser does not know as a channel.
         sentinels: Values in the feature matrix that stand for missing, replaced with NaN before any statistic is taken.
         relations: What a link means, by child and then by parent, as for :func:`read_cellprofiler_csv`.
         files: Object tables under custom file names, by object name, for a spreadsheet export.
