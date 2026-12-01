@@ -130,6 +130,26 @@ def test_the_downloads_read_back_at_the_shape_the_registry_claims(name: str) -> 
 
 @pytest.mark.network
 @pytest.mark.slow
+def test_cp_beginner_export_holds_nucleoli_to_roll_up() -> None:
+    """The tutorial's example of objects a cell has several of; it is rehosted, so no path of the machine that ran it may be in it."""
+    import base64
+    import re
+
+    directory = mt.ds.cp_beginner_export()
+    cells = mt.io.read_cellprofiler(directory, aggregate=("count", "mean"))
+    image = pd.read_csv(directory / "MyExpt_Image.csv")
+    assert cells.shape == (848, 757)
+    assert cells.n_obs == image["Count_Cells"].sum()
+    assert 0 < np.asarray(cells[:, "Nucleoli_count"].X).sum() <= image["Count_Nucleoli"].sum()
+    local = re.compile("/lustre|/ictstr01|/home/|/Users/")
+    for path in directory.glob("*.csv"):
+        text = path.read_text()
+        encoded = [base64.b64decode(m) for m in re.findall(r"[A-Za-z0-9+/]{200,}={0,2}", text)]
+        assert not local.search(text + "".join(blob.decode("latin1") for blob in encoded)), path.name
+
+
+@pytest.mark.network
+@pytest.mark.slow
 def test_jump_export_is_an_export_directory_that_reads() -> None:
     """The fixture tutorial 1 reads: a real ExportToSpreadsheet directory, untouched."""
     directory = mt.ds.jump_export()
