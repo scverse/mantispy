@@ -35,6 +35,7 @@
 
    ds.jump_cells
    ds.jump_export
+   ds.cp_beginner_export
    ds.jump_plate
    ds.scallops_arv471
    ds.cp_posh

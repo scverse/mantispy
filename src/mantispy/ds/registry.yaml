@@ -4606,6 +4606,34 @@ datasets:
         url: https://exampledata.scverse.org/mantispy/jump_cells/jump_cells_agg.h5ad
         sha256: 06ac79f68cab2b498490da1672ebb0f700d44ef71fb606d5526cb27b2cc105fb
 
+  cp_beginner_export:
+    type: mantispy
+    doc_header: The ExportToSpreadsheet directory of CellProfiler's Beginner Segmentation tutorial, with nucleoli.
+    # Run from the tutorial's pipeline and images (CellProfiler/tutorials, BSD-3; images BBBC022, copyright waived).
+    # Local paths and CellProfiler's ImageSet_* bookkeeping, which encodes them, were removed before hosting.
+    files:
+      - name: cp_beginner_export/MyExpt_Cells.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Cells.csv
+        sha256: 0341ab5d5c621a7eb2cf012d1a31fa65d860cbbc8d44a1438cd8ebe376f525ea
+      - name: cp_beginner_export/MyExpt_Cytoplasm.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Cytoplasm.csv
+        sha256: fd682161dff060bd8ee7a2ea5360687f75437a869a74db2c4b0fbb713c3d4069
+      - name: cp_beginner_export/MyExpt_Experiment.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Experiment.csv
+        sha256: f36cbcb4d89960688bc79b328e1a09cd24c5da8f23307d3a0fbadbe2c9add0f4
+      - name: cp_beginner_export/MyExpt_Image.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Image.csv
+        sha256: 0c2458935d11feea33b4cc8fa75735a3344ddb2d915a4b750e84aec37c12e468
+      - name: cp_beginner_export/MyExpt_Nuclei.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Nuclei.csv
+        sha256: f5e54d7987072baf08d9420a206e964cda6cb15b9c6d384ef24220a7baa311d0
+      - name: cp_beginner_export/MyExpt_Nucleoli.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_Nucleoli.csv
+        sha256: f1c75905e443981fb920d839b1b1534e462c733bff6234012f4a0e3b8b0bc315
+      - name: cp_beginner_export/MyExpt_NucleoliChildObjects.csv
+        url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_NucleoliChildObjects.csv
+        sha256: c6e62ad7302a3cc45fab8311f0dc8c8d2c84f5f8e3437db1a8736a4fb029eb48
+
   jump_plate:
     type: mantispy
     doc_header: The images, segmentations and load_data of one well of BR00121438, for io.read_cellprofiler_gallery.
