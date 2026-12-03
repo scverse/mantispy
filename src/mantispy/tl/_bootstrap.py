@@ -1580,12 +1580,14 @@ def _left_out_medians(pool_sorted, sub_nn, sub_start, base_lo, base_hi, own_lo, 
 
 
 def _leave_own_guides_out(
-    construct_reference, construct_pool, construct_unit, sub_unit, sub_start, sub_stop, sub_nn, pool_sub_start,
+    construct_reference, construct_pool, construct_own, sub_own, sub_start, sub_stop, sub_nn, pool_sub_start,
     pool_sub_stop,
 ):  # fmt: skip
     """Give each tested group of reference guides a pool of its base pool's guides less its own.
 
-    A pool is a range of guides, and a group's guides are one run of its base pool's, since guides sort by their group
+    A guide's own guides are those of its perturbation, ``construct_own`` and ``sub_own``: its group less any condition
+    column, so a group in one condition leaves out its guides in the condition its pool is drawn from too.
+    A pool is a range of guides, and a perturbation's guides are one run of its base pool's when guides sort by it
     first. The guides of each such base pool are listed twice more after all the others, and in that doubled list
     every pool's guides but one run of them are one range: the part after the run, then the part before it. No cell is
     copied; the new guides read the sorted cells of the ones they repeat.
@@ -1595,20 +1597,23 @@ def _leave_own_guides_out(
     """
     n_pools = pool_sub_start.size
     reference = np.flatnonzero(construct_reference)
-    pairs = np.unique(np.column_stack([construct_pool[reference], construct_unit[reference]]), axis=0)
+    pairs = np.unique(np.column_stack([construct_pool[reference], construct_own[reference]]), axis=0)
     construct_pool = construct_pool.copy()
     doubled: dict[int, int] = {}
     repeats: list[np.ndarray] = []
     n_listed = sub_start.size
     start, stop, base, own_lo, own_hi = [], [], [], [], []
-    for p, unit in pairs:
+    for p, perturbation in pairs:
         s0, s1 = int(pool_sub_start[p]), int(pool_sub_stop[p])
-        own = s0 + np.flatnonzero(sub_unit[s0:s1] == unit)
+        own = s0 + np.flatnonzero(sub_own[s0:s1] == perturbation)
         if own.size == 0:  # none of the group's guides are in this pool, so its null is the whole pool
             continue
         lo, hi = int(own[0]), int(own[-1]) + 1
         if hi - lo != own.size:
-            raise RuntimeError("a group's control guides do not sort together in their pool")
+            raise ValueError(
+                "test_reference needs a group's guides in each condition to sort together in their pool; put the "
+                "condition column last in groupby"
+            )
         if p not in doubled:
             doubled[p] = n_listed
             repeats.append(np.r_[s0:s1, s0:s1])
@@ -1619,7 +1624,7 @@ def _leave_own_guides_out(
         base.append(p)
         own_lo.append(lo)
         own_hi.append(hi)
-        construct_pool[reference[(construct_pool[reference] == p) & (construct_unit[reference] == unit)]] = (
+        construct_pool[reference[(construct_pool[reference] == p) & (construct_own[reference] == perturbation)]] = (
             n_pools + len(start) - 1
         )
     if repeats:
@@ -1797,6 +1802,7 @@ def bootstrap_features(
             Every other p-value is computed exactly, up to rounding and the clipping of guides' p-values under the combination rules.
         test_reference: Also test the groups made of reference cells, each against the reference guides outside it.
             A group's guide null leaves out its own guides, so pseudo-genes of control guides are tested as genes are, without their own cells in their null, and their p-values enter the q-values.
+            Its own guides are those of its group less any ``condition`` column in ``groupby``, so under ``"reference_group"`` a pseudo-gene in another condition leaves out its guides in ``reference_condition`` too.
             Every other group keeps the p-values and effects it has without this; its q-values move, as the family is larger.
             Each group must then be all reference cells or none, and ``control_scope`` cannot be ``"within_perturbation"``.
 
@@ -1804,9 +1810,10 @@ def bootstrap_features(
         ``None``, or the modified copy.
         Writes ``uns["mantispy"][key_added]``, a tidy frame of ``group``, ``feature``, ``effect`` (in the units of ``X``: under ``"median"``, the gene's median of its guides' medians minus the same of its guides' control pools; under the combination rules, the mean of the effects of the guides that move the way the gene is called, weighted by the root of their cells, so its sign is the call's), ``pvalue`` and ``qvalue`` (Benjamini-Hochberg over every gene and feature at once).
         Also writes ``uns["mantispy"][key_added + "_guides"]``, the same per guide, with ``replicate`` and ``n_cells`` columns and its own q-values.
+        Under ``test_reference`` both tables also have an ``is_reference`` column marking the rows of groups of reference cells.
 
     Raises:
-        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells or ``control_scope="within_perturbation"``, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
+        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells, ``control_scope="within_perturbation"``, or a ``condition`` column before another in ``groupby`` that keeps a group's guides in two conditions apart in one pool, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
         KeyError: ``exclude`` is not an ``obs`` column.
 
     Notes:
@@ -1977,12 +1984,19 @@ def bootstrap_features(
     sub_pool_idx = np.searchsorted(pool_keys, pool_of_row[pool_rows[sub_start]])
     pool_sub_start = np.searchsorted(sub_pool_idx, np.arange(pool_keys.size), side="left").astype(np.int64)
     pool_sub_stop = np.searchsorted(sub_pool_idx, np.arange(pool_keys.size), side="right").astype(np.int64)
-    n_base_pools = pool_keys.size
+    construct_reference = np.zeros(constructs.size, dtype=bool)
     if test_reference:
+        construct_reference = is_control[first_row]
+        # a guide's own guides are its perturbation's, in whichever condition its pool is drawn from
+        own_codes = (
+            group_codes(adata, [column for column in by if column != condition] or None)[0]
+            if condition in by
+            else unit_codes
+        )
         (
             construct_pool, sub_start, sub_stop, sub_nn, pool_sub_start, pool_sub_stop, base, own_lo, own_hi, n_empty,
         ) = _leave_own_guides_out(
-            is_control[first_row], construct_pool, construct_unit, unit_codes[pool_rows[sub_start]], sub_start,
+            construct_reference, construct_pool, own_codes[first_row], own_codes[pool_rows[sub_start]], sub_start,
             sub_stop, sub_nn, pool_sub_start, pool_sub_stop,
         )  # fmt: skip
         if n_empty:
@@ -2036,12 +2050,12 @@ def bootstrap_features(
                 gene_offsets, gene_observed,
             )  # fmt: skip
         else:
-            # Genes whose guides draw from a left-out pool are run apart, so that the store, its atom cap and its
-            # tails for every other gene are the ones they are without test_reference.
-            left_out_gene = np.zeros(genes.size, dtype=bool)
-            left_out_gene[gene_of_construct[construct_pool >= n_base_pools]] = True
+            # Groups of reference guides are run apart, so that the store, its atom cap and its tails for every other
+            # gene are the ones they are without test_reference.
+            reference_gene = np.zeros(genes.size, dtype=bool)
+            reference_gene[gene_of_construct[construct_reference]] = True
             gene_p = np.empty_like(gene_observed)
-            for part in (~left_out_gene, left_out_gene):
+            for part in (~reference_gene, reference_gene):
                 if not part.any():
                     continue
                 kept = part[gene_of_construct]
@@ -2064,6 +2078,10 @@ def bootstrap_features(
         }
     )
     table["qvalue"] = benjamini_hochberg(table["pvalue"].to_numpy())
+    if test_reference:
+        gene_reference = np.zeros(genes.size, dtype=bool)
+        gene_reference[gene_of_construct[construct_reference]] = True
+        table["is_reference"] = np.repeat(gene_reference, n_features)
 
     def sub_level(position: int) -> np.ndarray:
         return sub_keys.get_level_values(position).astype(str).to_numpy()[construct_sub]
@@ -2081,6 +2099,8 @@ def bootstrap_features(
     if condition is not None:
         guides.insert(2, condition, np.repeat(sub_level(sub_by.index(condition)), n_features))
     guides["qvalue"] = benjamini_hochberg(guides["pvalue"].to_numpy())
+    if test_reference:
+        guides["is_reference"] = np.repeat(construct_reference, n_features)
 
     logger.info(
         "bootstrap_features: %d of %d gene-feature pair(s) at q < 0.05 over %d gene(s)",
