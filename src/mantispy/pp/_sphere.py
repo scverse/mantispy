@@ -572,7 +572,9 @@ def tvn(
         What it needs is controls, per batch and not in total, because the covariance it whitens each batch by is estimated from that batch's controls alone.
         Centred on their own mean, ``n`` controls span at most ``n - 1`` directions, so a batch's covariance has full rank only with more controls than the rotation has components.
         A batch with no more controls than components is centred and scaled on its controls but not aligned by CORAL, which would whiten directions its controls do not span, and a warning names it: reduce to fewer components or pool smaller batches to align it.
+        A thin batch is left out of CORAL whatever ``epsilon``: earlier versions regularised its covariance by ``epsilon`` and aligned it, but ``epsilon`` alone then decided how the directions its controls do not span were scaled.
         With no more controls in all than features the rotation keeps one direction the controls do not span; it holds rounding alone, so it is left unscaled in every batch rather than divided by that rounding.
+        A component that holds rounding alone for another reason, such as collinear input features, is likewise left unscaled rather than divided by its rounding.
     """
     # Checked before the rotation, which is the expensive part, so a mistyped column costs nothing.
     if batch_key not in adata.obs:
