@@ -40,6 +40,8 @@ def phate(
     seed: int = 0,
     key_added: str = "phate",
     copy: bool = False,
+    *,
+    store_diffusion: bool = False,
 ) -> AnnData | None:
     """Embed the rows with PHATE, and keep its affinity graph and diffusion potential.
 
@@ -87,6 +89,11 @@ def phate(
             The exact path has no randomness.
         key_added: Name for the outputs.
         copy: Return a modified copy instead of mutating in place.
+        store_diffusion: Also write the diffusion operator, the random walk the potential is taken from: the affinity
+            with its unit self-loops, each row divided by its sum.
+            :func:`mantispy.tl.cluster` with ``graph="diffusion"`` clusters on it, the graph Brieflow's Leiden
+            partitions.
+            It is sparse, with one more entry per row than the affinity.
 
     Returns:
         ``None``, or the modified copy.
@@ -99,6 +106,9 @@ def phate(
         ``neighbors_key=key_added``.
         With ``store_potential``, writes the diffusion potential to ``obsm["X_" + key_added + "_potential"]``, and
         otherwise removes one an earlier call left there.
+        With ``store_diffusion``, writes the diffusion operator, between all rows on the landmark path too, to
+        ``obsp[key_added + "_diffusion"]`` and names it in ``uns[key_added]["diffusion_key"]``, and otherwise removes
+        one an earlier call left there.
 
     Raises:
         ValueError: An argument is out of range or not a whole number where one is needed, the representation has
@@ -209,6 +219,10 @@ def phate(
     graph.eliminate_zeros()
     adata.obsp[f"{key_added}_connectivities"] = graph
     adata.obsp[f"{key_added}_distances"] = distances
+    if store_diffusion:
+        adata.obsp[f"{key_added}_diffusion"] = walk
+    else:
+        adata.obsp.pop(f"{key_added}_diffusion", None)
     params: dict[str, object] = {
         "method": "phate",
         # scanpy counts the row itself among its neighbours.
@@ -230,6 +244,8 @@ def phate(
         "distances_key": f"{key_added}_distances",
         "params": params,
     }
+    if store_diffusion:
+        adata.uns[key_added]["diffusion_key"] = f"{key_added}_diffusion"
     get_logger().info("phate: t=%d, %s", t, "exact" if transitions is None else f"{transitions.shape[1]} landmarks")
     return None
 
