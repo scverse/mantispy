@@ -951,7 +951,23 @@ _SCOPES = {
         "condition": "Metadata_Treatment",
         "reference_condition": "a",
     },
+    # The condition only as a groupby column, so the pseudo-gene in each condition is its own group.
+    "pooled_by_gene_and_treatment": {"groupby": ["Metadata_Gene", "Metadata_Treatment"]},
+    "pooled_by_treatment_and_gene": {"groupby": ["Metadata_Treatment", "Metadata_Gene"]},
+    "pooled_condition_first": {
+        "groupby": ["Metadata_Treatment", "Metadata_Gene"],
+        "condition": "Metadata_Treatment",
+    },
 }
+
+
+def _group_label(scope, gene, condition):
+    """The group's label in the tables: the gene, or the tuple of the groupby columns."""
+    by = scope.get("groupby")
+    if by is None:
+        return gene
+    values = {"Metadata_Gene": gene, "Metadata_Treatment": condition}
+    return str(tuple(values[column] for column in by))
 
 
 def _gene_rows(adata, key):
@@ -1005,7 +1021,7 @@ def test_a_pseudogene_is_tested_as_if_its_guides_were_taken_out_of_the_reference
         removed.obs["Metadata_Control_Type"] = np.where(cells, "treatment", removed.obs["Metadata_Control_Type"])
         mt.tl.bootstrap_features(removed, **kwargs)
         for condition in conditions:
-            group = f"('{pseudogene}', '{condition}')" if _SCOPES[scope] else pseudogene
+            group = _group_label(_SCOPES[scope], pseudogene, condition)
             for ours, theirs in (
                 (left_out, removed.uns["mantispy"]["bootstrap"]),
                 (left_out_guides, removed.uns["mantispy"]["bootstrap_guides"]),
@@ -1052,13 +1068,52 @@ def test_test_reference_refuses_a_mixed_group_and_a_scope_without_reference():
     mt.tl.bootstrap_features(adata)
 
 
-def test_test_reference_refuses_a_condition_that_splits_a_group_in_its_pool():
-    """Pooled across conditions with the condition first in groupby, a pseudo-gene's guides in a and b are apart."""
-    adata = _pseudogene_screen(np.random.default_rng(25), conditions="ab")
-    kwargs = {"groupby": ["Metadata_Treatment", "Metadata_Gene"], "condition": "Metadata_Treatment"}
-    with pytest.raises(ValueError, match="put the condition column last in groupby"):
-        mt.tl.bootstrap_features(adata, test_reference=True, **kwargs)
-    mt.tl.bootstrap_features(adata, test_reference=True, **{**kwargs, "groupby": kwargs["groupby"][::-1]})
+def _shared_label_screen(rng, labels_b):
+    """Two control genes whose guides share labels, each grouped into pseudo-genes, and two genes.
+
+    Pseudo-gene ``nontargeting_i`` has guides ``s{4i}`` to ``s{4i + 3}``; ``intergenic_i`` has the labels ``labels_b(i)``.
+    """
+    groups = [(f"nontargeting_{i // 4}", f"s{i}", int(rng.integers(5, 40)), 0.0, "a") for i in range(16)]
+    for i in range(4):
+        groups += [(f"intergenic_{i}", label, int(rng.integers(5, 40)), 0.0, "a") for label in labels_b(i)]
+    groups += [("G", f"g{i}", int(rng.integers(5, 40)), 0.0, "a") for i in range(3)]
+    groups += [("H", f"h{i}", int(rng.integers(5, 40)), 0.8, "a") for i in range(4)]
+    adata = _cells(groups, rng, n_features=3, guide_sd=0.3)
+    gene = adata.obs["Metadata_Gene"]
+    adata.obs["Metadata_Control_Type"] = np.where(
+        gene.str.startswith("nontargeting") | gene.str.startswith("intergenic"), "negcon", "treatment"
+    )
+    return adata
+
+
+@pytest.mark.parametrize(("method", "median"), [("stouffer", "lower"), ("order", "midpoint"), ("median", "midpoint")])
+def test_a_pseudogene_leaves_out_every_guide_that_carries_one_of_its_labels(method, median):
+    """nontargeting_0 and intergenic_0 both have guides s0 to s3: two guides each in every null, but one to the label.
+
+    Either pseudo-gene's null leaves out all eight, as if every control cell labelled s0 to s3 left the reference.
+    """
+    adata = _shared_label_screen(np.random.default_rng(27), lambda i: [f"s{4 * i + k}" for k in range(4)])
+    kwargs = {"method": method, "median": median, "rtol": 0.0}
+    mt.tl.bootstrap_features(adata, test_reference=True, **kwargs)
+    ours = adata.uns["mantispy"]["bootstrap"]
+    removed = adata.copy()
+    labelled = removed.obs["Metadata_sgRNA"].isin([f"s{k}" for k in range(4)]).to_numpy()
+    removed.obs["Metadata_Control_Type"] = np.where(labelled, "treatment", removed.obs["Metadata_Control_Type"])
+    mt.tl.bootstrap_features(removed, **kwargs)
+    theirs = removed.uns["mantispy"]["bootstrap"]
+    for group in ("nontargeting_0", "intergenic_0"):
+        a = ours[ours["group"] == group].reset_index(drop=True)
+        b = theirs[theirs["group"] == group].reset_index(drop=True)
+        np.testing.assert_allclose(a["pvalue"], b["pvalue"], rtol=1e-12, atol=1e-15)
+        np.testing.assert_array_equal(a["effect"].to_numpy(), b["effect"].to_numpy())
+
+
+def test_test_reference_refuses_groups_that_share_only_some_labels():
+    """intergenic_i has guides s{4i + 2} to s{4i + 5}, half of nontargeting_i's and half of the next one's."""
+    adata = _shared_label_screen(np.random.default_rng(28), lambda i: [f"s{(4 * i + k) % 16}" for k in range(2, 6)])
+    with pytest.raises(ValueError, match="share some of their guide labels but not all"):
+        mt.tl.bootstrap_features(adata, test_reference=True)
+    mt.tl.bootstrap_features(adata)
 
 
 @pytest.mark.parametrize(("method", "median"), [("stouffer", "lower"), ("order", "lower"), ("median", "midpoint")])

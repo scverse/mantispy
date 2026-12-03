@@ -1580,53 +1580,74 @@ def _left_out_medians(pool_sorted, sub_nn, sub_start, base_lo, base_hi, own_lo, 
 
 
 def _leave_own_guides_out(
-    construct_reference, construct_pool, construct_own, sub_own, sub_start, sub_stop, sub_nn, pool_sub_start,
-    pool_sub_stop,
+    construct_reference, construct_pool, construct_unit, construct_label, sub_label, sub_start, sub_stop, sub_nn,
+    pool_sub_start, pool_sub_stop,
 ):  # fmt: skip
     """Give each tested group of reference guides a pool of its base pool's guides less its own.
 
-    A guide's own guides are those of its perturbation, ``construct_own`` and ``sub_own``: its group less any condition
-    column, so a group in one condition leaves out its guides in the condition its pool is drawn from too.
-    A pool is a range of guides, and a perturbation's guides are one run of its base pool's when guides sort by it
-    first. The guides of each such base pool are listed twice more after all the others, and in that doubled list
+    A guide is named by its replicate label, so a group's own guides are every guide of its pool that carries one of
+    its guides' labels, whatever group or condition it belongs to. Groups that share a label form a block, and must
+    share all their labels, so that a group's own guides are its block's.
+
+    A pool is a range of guides. The guides of each base pool a tested group draws from are listed twice more after
+    all the others, ordered by block, label and position, so that each block's guides are one run; in that doubled list
     every pool's guides but one run of them are one range: the part after the run, then the part before it. No cell is
     copied; the new guides read the sorted cells of the ones they repeat.
 
     Returns the constructs' pools, the guide and pool arrays with the new ones appended, each new pool's base pool and
-    own guides (``own_lo:own_hi``, positions among the original guides), and how many new pools have no guide left.
+    own guides (``own_lo:own_hi``, positions in the appended list), and how many new pools have no guide left.
+
+    Raises:
+        ValueError: Two groups of reference guides share some of their guide labels but not all.
     """
     n_pools = pool_sub_start.size
     reference = np.flatnonzero(construct_reference)
-    pairs = np.unique(np.column_stack([construct_pool[reference], construct_own[reference]]), axis=0)
+    units = construct_unit[reference]
+    label_sets = {int(u): frozenset(construct_label[reference[units == u]].tolist()) for u in np.unique(units)}
+    block_of: dict[int, int] = {}
+    block_labels: list[frozenset[int]] = []
+    for labels in label_sets.values():
+        blocks = {block_of[label] for label in labels if label in block_of}
+        if blocks and any(block_labels[b] != labels for b in blocks):
+            raise ValueError(
+                "test_reference leaves out a group's guides by their labels, and two groups of reference guides share "
+                "some of their guide labels but not all; label each pseudo-gene's guides so that groups share all of "
+                "their labels or none"
+            )
+        if not blocks:
+            block_labels.append(labels)
+            for label in labels:
+                block_of[label] = len(block_labels) - 1
     construct_pool = construct_pool.copy()
-    doubled: dict[int, int] = {}
     repeats: list[np.ndarray] = []
     n_listed = sub_start.size
     start, stop, base, own_lo, own_hi = [], [], [], [], []
-    for p, perturbation in pairs:
+    for p in np.unique(construct_pool[reference]):
         s0, s1 = int(pool_sub_start[p]), int(pool_sub_stop[p])
-        own = s0 + np.flatnonzero(sub_own[s0:s1] == perturbation)
-        if own.size == 0:  # none of the group's guides are in this pool, so its null is the whole pool
-            continue
-        lo, hi = int(own[0]), int(own[-1]) + 1
-        if hi - lo != own.size:
-            raise ValueError(
-                "test_reference needs a group's guides in each condition to sort together in their pool; put the "
-                "condition column last in groupby"
-            )
-        if p not in doubled:
-            doubled[p] = n_listed
-            repeats.append(np.r_[s0:s1, s0:s1])
-            n_listed += 2 * (s1 - s0)
-        first = doubled[p]
-        start.append(first + hi - s0)
-        stop.append(first + (s1 - s0) + lo - s0)
-        base.append(p)
-        own_lo.append(lo)
-        own_hi.append(hi)
-        construct_pool[reference[(construct_pool[reference] == p) & (construct_own[reference] == perturbation)]] = (
-            n_pools + len(start) - 1
-        )
+        width = s1 - s0
+        labels = sub_label[s0:s1]
+        block = np.array([block_of.get(int(label), -1) for label in labels], dtype=np.int64)
+        order = np.lexsort((np.arange(width), labels, block))
+        rank = np.empty(width, dtype=np.int64)
+        rank[order] = np.arange(width)
+        first = n_listed
+        repeats.append(np.concatenate([s0 + order, s0 + order]))
+        n_listed += 2 * width
+        made: dict[tuple[int, int], int] = {}
+        in_pool = reference[construct_pool[reference] == p]
+        for unit in np.unique(construct_unit[in_pool]):
+            own = np.flatnonzero(np.isin(labels, list(label_sets[int(unit)])))
+            if own.size == 0:  # none of the group's guides are in this pool, so its null is the whole pool
+                continue
+            lo, hi = int(rank[own].min()), int(rank[own].max()) + 1
+            if (lo, hi) not in made:
+                start.append(first + hi)
+                stop.append(first + width + lo)
+                base.append(p)
+                own_lo.append(first + lo)
+                own_hi.append(first + hi)
+                made[lo, hi] = n_pools + len(start) - 1
+            construct_pool[in_pool[construct_unit[in_pool] == unit]] = made[lo, hi]
     if repeats:
         repeated = np.concatenate(repeats)
         sub_start = np.concatenate([sub_start, sub_start[repeated]])
@@ -1802,7 +1823,8 @@ def bootstrap_features(
             Every other p-value is computed exactly, up to rounding and the clipping of guides' p-values under the combination rules.
         test_reference: Also test the groups made of reference cells, each against the reference guides outside it.
             A group's guide null leaves out its own guides, so pseudo-genes of control guides are tested as genes are, without their own cells in their null, and their p-values enter the q-values.
-            Its own guides are those of its group less any ``condition`` column in ``groupby``, so under ``"reference_group"`` a pseudo-gene in another condition leaves out its guides in ``reference_condition`` too.
+            A guide is named by its ``replicate`` label, so a group's own guides are every reference guide in its pool that carries one of its guides' labels, in whatever condition or group: under ``"reference_group"`` a pseudo-gene in another condition leaves out its guides in ``reference_condition`` too.
+            Control guides of two groups that share a label stay two guides in every null, but a group of either leaves out both, as the label cannot tell them apart; groups that share a label must share all their labels.
             Every other group keeps the p-values and effects it has without this; its q-values move, as the family is larger.
             Each group must then be all reference cells or none, and ``control_scope`` cannot be ``"within_perturbation"``.
 
@@ -1813,7 +1835,7 @@ def bootstrap_features(
         Under ``test_reference`` both tables also have an ``is_reference`` column marking the rows of groups of reference cells.
 
     Raises:
-        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells, ``control_scope="within_perturbation"``, or a ``condition`` column before another in ``groupby`` that keeps a group's guides in two conditions apart in one pool, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
+        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells, ``control_scope="within_perturbation"``, or two groups of reference guides that share some of their guide labels but not all, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
         KeyError: ``exclude`` is not an ``obs`` column.
 
     Notes:
@@ -1987,17 +2009,13 @@ def bootstrap_features(
     construct_reference = np.zeros(constructs.size, dtype=bool)
     if test_reference:
         construct_reference = is_control[first_row]
-        # a guide's own guides are its perturbation's, in whichever condition its pool is drawn from
-        own_codes = (
-            group_codes(adata, [column for column in by if column != condition] or None)[0]
-            if condition in by
-            else unit_codes
-        )
+        # a guide is named by its label, so a group's own guides are those that carry its guides' labels
+        label_codes = group_codes(adata, replicate)[0]
         (
             construct_pool, sub_start, sub_stop, sub_nn, pool_sub_start, pool_sub_stop, base, own_lo, own_hi, n_empty,
         ) = _leave_own_guides_out(
-            construct_reference, construct_pool, own_codes[first_row], own_codes[pool_rows[sub_start]], sub_start,
-            sub_stop, sub_nn, pool_sub_start, pool_sub_stop,
+            construct_reference, construct_pool, construct_unit, label_codes[first_row],
+            label_codes[pool_rows[sub_start]], sub_start, sub_stop, sub_nn, pool_sub_start, pool_sub_stop,
         )  # fmt: skip
         if n_empty:
             logger.warning(
