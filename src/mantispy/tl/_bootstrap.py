@@ -1585,9 +1585,11 @@ def _leave_own_guides_out(
 ):  # fmt: skip
     """Give each tested group of reference guides a pool of its base pool's guides less its own.
 
-    A guide is named by its replicate label, so a group's own guides are every guide of its pool that carries one of
-    its guides' labels, whatever group or condition it belongs to. Groups that share a label form a block, and must
-    share all their labels, so that a group's own guides are its block's.
+    A guide is named by its replicate label. Labels that some group carries together are one block, and so, in turn, are
+    blocks that share a label: a group's own guides are every guide of its pool that carries a label of its block,
+    whatever group or condition it belongs to. A pseudo-gene that lost a guide in one condition is so still one block,
+    and two groups that share some labels and not others leave out each other's guides too, which only shrinks their
+    nulls.
 
     A pool is a range of guides. The guides of each base pool a tested group draws from are listed twice more after
     all the others, ordered by block, label and position, so that each block's guides are one run; in that doubled list
@@ -1595,29 +1597,34 @@ def _leave_own_guides_out(
     copied; the new guides read the sorted cells of the ones they repeat.
 
     Returns the constructs' pools, the guide and pool arrays with the new ones appended, each new pool's base pool and
-    own guides (``own_lo:own_hi``, positions in the appended list), and how many new pools have no guide left.
-
-    Raises:
-        ValueError: Two groups of reference guides share some of their guide labels but not all.
+    own guides (``own_lo:own_hi``, positions in the appended list), how many new pools have no guide left, and how many
+    blocks join groups none of which carries all of the block's labels.
     """
     n_pools = pool_sub_start.size
     reference = np.flatnonzero(construct_reference)
     units = construct_unit[reference]
     label_sets = {int(u): frozenset(construct_label[reference[units == u]].tolist()) for u in np.unique(units)}
-    block_of: dict[int, int] = {}
-    block_labels: list[frozenset[int]] = []
+    parent: dict[int, int] = {}
+
+    def root(label: int) -> int:
+        while parent[label] != label:
+            parent[label] = parent[parent[label]]
+            label = parent[label]
+        return label
+
     for labels in label_sets.values():
-        blocks = {block_of[label] for label in labels if label in block_of}
-        if blocks and any(block_labels[b] != labels for b in blocks):
-            raise ValueError(
-                "test_reference leaves out a group's guides by their labels, and two groups of reference guides share "
-                "some of their guide labels but not all; label each pseudo-gene's guides so that groups share all of "
-                "their labels or none"
-            )
-        if not blocks:
-            block_labels.append(labels)
-            for label in labels:
-                block_of[label] = len(block_labels) - 1
+        for label in labels:
+            parent.setdefault(label, label)
+        first_label = next(iter(labels))
+        for label in labels:
+            parent[root(label)] = root(first_label)
+    block_of = {label: root(label) for label in parent}
+    group_block = {unit: block_of[next(iter(labels))] for unit, labels in label_sets.items()}
+    block_labels: dict[int, set[int]] = {}
+    for label, block in block_of.items():
+        block_labels.setdefault(block, set()).add(label)
+    whole = {group_block[unit] for unit, labels in label_sets.items() if labels == block_labels[group_block[unit]]}
+    n_joined = len(block_labels) - len(whole)
     construct_pool = construct_pool.copy()
     repeats: list[np.ndarray] = []
     n_listed = sub_start.size
@@ -1636,7 +1643,7 @@ def _leave_own_guides_out(
         made: dict[tuple[int, int], int] = {}
         in_pool = reference[construct_pool[reference] == p]
         for unit in np.unique(construct_unit[in_pool]):
-            own = np.flatnonzero(np.isin(labels, list(label_sets[int(unit)])))
+            own = np.flatnonzero(block == group_block[int(unit)])
             if own.size == 0:  # none of the group's guides are in this pool, so its null is the whole pool
                 continue
             lo, hi = int(rank[own].min()), int(rank[own].max()) + 1
@@ -1665,6 +1672,7 @@ def _leave_own_guides_out(
         np.asarray(own_lo, dtype=np.int64),
         np.asarray(own_hi, dtype=np.int64),
         int((start_ == stop_).sum()),
+        n_joined,
     )
 
 
@@ -1824,7 +1832,8 @@ def bootstrap_features(
         test_reference: Also test the groups made of reference cells, each against the reference guides outside it.
             A group's guide null leaves out its own guides, so pseudo-genes of control guides are tested as genes are, without their own cells in their null, and their p-values enter the q-values.
             A guide is named by its ``replicate`` label, so a group's own guides are every reference guide in its pool that carries one of its guides' labels, in whatever condition or group: under ``"reference_group"`` a pseudo-gene in another condition leaves out its guides in ``reference_condition`` too.
-            Control guides of two groups that share a label stay two guides in every null, but a group of either leaves out both, as the label cannot tell them apart; groups that share a label must share all their labels.
+            Groups that share a label leave out each other's guides: a pseudo-gene that lost a guide in one condition still leaves out that guide where it exists, and control guides of two groups that share a label, which stay two guides in every null, are both left out, as the label cannot tell them apart.
+            Groups that share some labels but not others leave out all of them, with a warning, since that is also how guides that drop out differently between conditions look; it only shrinks their nulls.
             Every other group keeps the p-values and effects it has without this; its q-values move, as the family is larger.
             Each group must then be all reference cells or none, and ``control_scope`` cannot be ``"within_perturbation"``.
 
@@ -1835,7 +1844,7 @@ def bootstrap_features(
         Under ``test_reference`` both tables also have an ``is_reference`` column marking the rows of groups of reference cells.
 
     Raises:
-        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells, ``control_scope="within_perturbation"``, or two groups of reference guides that share some of their guide labels but not all, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
+        ValueError: ``method`` or ``median`` is unknown, ``rtol`` is negative or not finite, ``control_scope`` is unknown, ``test_reference`` meets a group of both reference and other cells or ``control_scope="within_perturbation"``, a scope that needs ``condition`` or ``reference_condition`` lacks it, ``"within_perturbation"`` is used without ``condition`` in ``groupby``, the controls in ``reference_condition`` are empty, no guide has a null to draw from, or the matrix holds an infinite value.
         KeyError: ``exclude`` is not an ``obs`` column.
 
     Notes:
@@ -2013,10 +2022,19 @@ def bootstrap_features(
         label_codes = group_codes(adata, replicate)[0]
         (
             construct_pool, sub_start, sub_stop, sub_nn, pool_sub_start, pool_sub_stop, base, own_lo, own_hi, n_empty,
+            n_joined,
         ) = _leave_own_guides_out(
             construct_reference, construct_pool, construct_unit, label_codes[first_row],
             label_codes[pool_rows[sub_start]], sub_start, sub_stop, sub_nn, pool_sub_start, pool_sub_stop,
         )  # fmt: skip
+        if n_joined:
+            logger.warning(
+                "bootstrap_features: %d set(s) of reference groups share guide labels without one group carrying all "
+                "of them, so each of those groups leaves out the guides of all of them",
+                n_joined,
+                deep="expected where guides drop out differently between conditions; otherwise give each pseudo-gene "
+                "guides of its own labels",
+            )
         if n_empty:
             logger.warning(
                 "bootstrap_features: %d group(s) of reference cells hold every control guide of their pool, so no "
