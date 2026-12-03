@@ -194,6 +194,18 @@ def test_a_rerun_without_the_potential_removes_the_old_one():
     assert "X_phate_potential" not in adata.obsm
 
 
+def test_the_diffusion_operator_is_stored_on_request_between_all_rows():
+    adata = _blobs()
+    mt.tl.phate(adata, knn=5, n_landmark=30, store_diffusion=True)
+    walk = adata.obsp["phate_diffusion"]
+    assert sp.issparse(walk) and walk.shape == (adata.n_obs, adata.n_obs)
+    np.testing.assert_allclose(walk.sum(axis=1), 1.0, rtol=1e-12)
+    np.testing.assert_array_equal(walk.diagonal() > 0, True)
+    assert adata.uns["phate"]["diffusion_key"] == "phate_diffusion"
+    mt.tl.phate(adata, knn=5, n_landmark=30)
+    assert "phate_diffusion" not in adata.obsp and "diffusion_key" not in adata.uns["phate"]
+
+
 def test_an_automatic_t_is_recorded_and_a_given_t_is_kept():
     adata = _blobs()
     mt.tl.phate(adata, t=7)

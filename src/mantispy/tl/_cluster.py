@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numbers
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -13,6 +13,8 @@ from mantispy._core.logging import get_logger
 from mantispy._core.mutation import inplace_or_copy
 
 METHODS = ("hierarchical", "leiden")
+#: The graphs of a ``neighbors_key`` record :func:`cluster` can partition with ``method="leiden"``.
+GRAPHS = ("connectivities", "diffusion")
 
 _DOMINANT_SHARE = 0.8
 
@@ -115,6 +117,50 @@ def _stability_cut(
     return parts[best], float(grid[best]), float(smooth[best])
 
 
+def _leiden_on_diffusion(
+    adata: AnnData, operator: Any, resolution: float, seed: int, key_added: str, neighbors_key: str
+) -> None:
+    """Partition the symmetrised diffusion operator, self-loops kept, as ``leidenalg`` does Brieflow's.
+
+    The graph holds each pair once and each self-loop once, the graph :meth:`igraph.Graph.Weighted_Adjacency` builds
+    from the symmetric matrix; scanpy's builder would add every pair in both directions.
+    """
+    try:
+        import igraph
+        import leidenalg
+    except ImportError as error:
+        raise ImportError("graph='diffusion' needs the leidenalg and igraph packages: pip install leidenalg") from error
+    import scipy.sparse as sp
+
+    matrix = sp.csr_matrix(operator).astype(np.float64)
+    upper = sp.triu((matrix + matrix.T) / 2.0).tocoo()
+    keep = upper.data != 0
+    rows, cols, weights = upper.row[keep], upper.col[keep], upper.data[keep]
+    order = np.lexsort((cols, rows))
+    network = igraph.Graph(n=adata.n_obs, edges=np.column_stack([rows[order], cols[order]]).tolist(), directed=False)
+    network.es["weight"] = weights[order].tolist()
+    partition = leidenalg.find_partition(
+        network,
+        leidenalg.RBConfigurationVertexPartition,
+        weights="weight",
+        resolution_parameter=resolution,
+        n_iterations=-1,
+        seed=int(seed),
+    )
+    labels = np.asarray(partition.membership)
+    adata.obs[key_added] = pd.Categorical(labels.astype(str), categories=[str(c) for c in range(labels.max() + 1)])
+    adata.uns[key_added] = {
+        "params": {
+            "resolution": resolution,
+            "n_iterations": -1,
+            "random_state": int(seed),
+            "neighbors_key": neighbors_key,
+            "graph": "diffusion",
+        },
+        "modularity": float(partition.modularity),
+    }
+
+
 @inplace_or_copy(expects="aggregate")
 def cluster(
     adata: AnnData,
@@ -131,13 +177,15 @@ def cluster(
     *,
     stability_window: tuple[float, float] | None = None,
     neighbors_key: str | None = None,
+    graph: Literal["connectivities", "diffusion"] = "connectivities",
+    seed: int = 0,
 ) -> AnnData | None:
     """Cluster the profiles and store the labels, with the linkage tree for a dendrogram.
 
     Args:
         adata: Profiles to cluster, normally one consensus profile per perturbation from :func:`~mantispy.tl.consensus`.
         use_rep: Cluster ``obsm[use_rep]`` (an embedding such as :func:`~scanpy.pp.pca` writes) instead of ``X``, or ``None`` for ``X``.
-        method: ``"hierarchical"`` (the default) builds a linkage tree with scipy; ``"leiden"`` delegates to :func:`scanpy.tl.leiden` on the neighbors graph and stores no tree.
+        method: ``"hierarchical"`` (the default) builds a linkage tree with scipy; ``"leiden"`` delegates to :func:`scanpy.tl.leiden` on the neighbors graph, or to ``leidenalg`` with ``graph="diffusion"``, and stores no tree.
         linkage: The scipy linkage method for ``method="hierarchical"``, for example ``"average"``, ``"complete"`` or ``"ward"``.
         metric: The scipy pairwise distance for ``method="hierarchical"``.
             ``"correlation"`` is ``1 - Pearson`` between profiles.
@@ -147,7 +195,7 @@ def cluster(
             Mutually exclusive with ``distance_cut``; ``method="hierarchical"`` only.
         criterion: Which score picks the automatic cut for ``method="hierarchical"``: ``"silhouette"`` (the default) keeps the cut with the best silhouette, ``"stability"`` keeps the cut whose cluster membership is most stable across nearby heights.
             Ignored when ``distance_cut`` or ``n_clusters`` is given, or when ``method != "hierarchical"``.
-        resolution: Passed to :func:`scanpy.tl.leiden` for ``method="leiden"``.
+        resolution: The Leiden resolution for ``method="leiden"``, passed to :func:`scanpy.tl.leiden`, or to ``leidenalg`` with ``graph="diffusion"``; higher values give more clusters.
         key_added: ``obs`` column the labels are written to.
         copy: Return a modified copy instead of mutating in place.
         stability_window: Optional ``(low, high)`` height band the ``criterion="stability"`` sweep is restricted to, in the same height units as ``distance_cut`` (for ``metric="correlation"``, height is ``1 - correlation``, so the correlation window 0.4 to 0.7 is ``(0.3, 0.6)``).
@@ -157,6 +205,26 @@ def cluster(
             such as the affinity :func:`~mantispy.tl.phate` writes under its ``key_added``, instead of building a
             kNN graph with :func:`scanpy.pp.neighbors`; ``use_rep`` is then unused.
             ``None`` (the default) builds the kNN graph.
+        graph: Which graph of the ``neighbors_key`` record to cluster on.
+            ``"connectivities"`` (the default) is the symmetric graph without self-loops that every such record
+            holds, clustered by :func:`scanpy.tl.leiden`.
+            ``"diffusion"`` is the diffusion operator :func:`~mantispy.tl.phate` writes with ``store_diffusion=True``,
+            symmetrised as ``(P + P.T) / 2`` with its self-loops kept, and partitioned by ``leidenalg`` under the
+            modularity with ``resolution`` (``RBConfigurationVertexPartition``), iterated until it no longer improves:
+            the graph and partition of Brieflow's PHATE clustering, which needs the ``leidenalg`` package.
+            The two graphs weigh the same neighbours differently, so one resolution can give a different number of
+            clusters on each; on this one the clusters are numbered from the largest.
+            The labels equal Brieflow's for the same graph, resolution and seed only under the same ``leidenalg``
+            version: 0.11 and 0.12 partition the same graph with the same seed differently.
+            Brieflow's ``phate.PHATE`` also reduces an input of more than 100 columns to 100 by a randomised PCA
+            before it builds the graph, a step :func:`~mantispy.tl.phate` does not take, so on a wider input the graphs
+            differ; the labels were checked equal on inputs of at most 100 columns and fewer rows than ``n_landmark``.
+        seed: Seed for ``method="leiden"``, an integer in ``[0, 2**31)``: for the neighbour search and Leiden, or
+            ``leidenalg`` on ``graph="diffusion"``.
+            The bound is below :func:`~mantispy.tl.phate`'s ``2**32`` because ``leidenalg`` before 0.12 takes only a
+            signed 32-bit seed.
+            ``0``, the default, is scanpy's own.
+            ``method="hierarchical"`` has no randomness.
 
     Returns:
         ``None``, or the modified copy.
@@ -167,8 +235,9 @@ def cluster(
         The score that did not run stays ``nan``.
 
     Raises:
-        KeyError: ``uns[neighbors_key]`` does not name a graph in ``obsp``.
-        ValueError: ``method`` is not one of ``METHODS``, ``neighbors_key`` is given without ``method="leiden"`` or equals ``key_added``, both ``distance_cut`` and ``n_clusters`` are given, ``criterion`` is not ``"silhouette"`` or ``"stability"``, ``stability_window`` is not a length-2 ``(low, high)`` pair of numbers with ``low < high`` or does not overlap the tree's height range, or the object has fewer than two rows to cluster.
+        KeyError: ``uns[neighbors_key]`` does not name a graph in ``obsp``, or not the one ``graph`` asks for.
+        ImportError: ``graph="diffusion"`` without the ``leidenalg`` package.
+        ValueError: ``method`` is not one of ``METHODS``, ``graph`` is not one of ``GRAPHS`` or is ``"diffusion"`` without a ``neighbors_key``, ``seed`` is not a whole number in ``[0, 2**31)``, ``neighbors_key`` is given without ``method="leiden"`` or equals ``key_added``, both ``distance_cut`` and ``n_clusters`` are given, ``criterion`` is not ``"silhouette"`` or ``"stability"``, ``stability_window`` is not a length-2 ``(low, high)`` pair of numbers with ``low < high`` or does not overlap the tree's height range, or the object has fewer than two rows to cluster.
 
     Notes:
         With neither ``distance_cut`` nor ``n_clusters`` the granularity is chosen automatically.
@@ -196,6 +265,12 @@ def cluster(
             raise ValueError(f"stability_window must have low < high, got {stability_window!r}")
     if neighbors_key is not None and method != "leiden":
         raise ValueError(f"neighbors_key is a graph for method='leiden', got method={method!r}")
+    if graph not in GRAPHS:
+        raise ValueError(f"graph must be one of {GRAPHS}, got {graph!r}")
+    if graph != "connectivities" and neighbors_key is None:
+        raise ValueError(f"graph={graph!r} is read from a neighbors_key record; pass neighbors_key, such as 'phate'")
+    if not (isinstance(seed, numbers.Integral) and not isinstance(seed, bool) and 0 <= seed < 2**31):
+        raise ValueError(f"seed must be a whole number in [0, 2**31), got {seed!r}")
     if adata.n_obs < 2:
         raise ValueError(f"clustering needs at least two rows, got {adata.n_obs}")
 
@@ -206,15 +281,24 @@ def cluster(
             if key_added == neighbors_key:
                 raise ValueError(f"key_added={key_added!r} would overwrite the graph record it clusters on")
             entry = adata.uns.get(neighbors_key)
-            graph = entry.get("connectivities_key") if isinstance(entry, Mapping) else None
-            if graph is None or graph not in adata.obsp:
-                raise KeyError(f"uns has no graph {neighbors_key!r}; run mt.tl.phate or sc.pp.neighbors with that key")
-            graph_args = {"use": f"obsp.{graph}"}
+            obsp_key = entry.get(f"{graph}_key") if isinstance(entry, Mapping) else None
+            if obsp_key is None or obsp_key not in adata.obsp:
+                hint = (
+                    "run mt.tl.phate with store_diffusion=True"
+                    if graph == "diffusion"
+                    else "run mt.tl.phate or sc.pp.neighbors with that key"
+                )
+                raise KeyError(f"uns has no graph {neighbors_key!r} with its {graph}; {hint}")
+            if graph == "diffusion":
+                _leiden_on_diffusion(adata, adata.obsp[obsp_key], resolution, seed, key_added, neighbors_key)
+                _warn_if_degenerate(adata.obs[key_added].to_numpy())
+                return None
+            graph_args = {"use": f"obsp.{obsp_key}"}
         elif use_rep is not None and use_rep not in adata.obsm:
             raise KeyError(f"obsm has no representation {use_rep!r}; run sc.pp.pca first, or pass use_rep=None")
         else:
             # scanpy would read None as X_pca, or compute it, on more than 50 features.
-            sc.pp.neighbors(adata, use_rep="X" if use_rep is None else use_rep)
+            sc.pp.neighbors(adata, use_rep="X" if use_rep is None else use_rep, random_state=seed)
             graph_args = {}
         sc.tl.leiden(
             adata,
@@ -223,6 +307,7 @@ def cluster(
             flavor="igraph",
             n_iterations=2,
             directed=False,
+            random_state=seed,
             **graph_args,
         )
         _warn_if_degenerate(adata.obs[key_added].to_numpy())

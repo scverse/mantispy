@@ -8,6 +8,7 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 from sklearn.metrics import adjusted_rand_score
 
@@ -275,3 +276,81 @@ def test_the_default_leiden_path_passes_no_graph_key(planted):
         warnings.simplefilter("always")
         mt.tl.cluster(planted, method="leiden", use_rep=None)
     assert not any("neighbors_key" in str(w.message) for w in caught)
+
+
+def _brieflow_leiden(operator, resolution, seed):
+    """Brieflow's Leiden: the dense symmetrised diffusion operator, self-loops kept, partitioned by leidenalg."""
+    igraph = pytest.importorskip("igraph")
+    leidenalg = pytest.importorskip("leidenalg")
+    weights = (operator + operator.T) / 2
+    network = igraph.Graph.Weighted_Adjacency(weights.tolist(), mode="undirected")
+    partition = leidenalg.find_partition(
+        network,
+        partition_type=leidenalg.RBConfigurationVertexPartition,
+        weights=network.es["weight"],
+        n_iterations=-1,
+        seed=seed,
+        resolution_parameter=resolution,
+    )
+    return np.asarray(partition.membership)
+
+
+@pytest.mark.parametrize(("resolution", "seed"), [(1.0, 42), (2.0, 0), (0.5, 7)])
+def test_leiden_on_the_diffusion_operator_partitions_as_brieflow_does(planted, resolution, seed):
+    planted.obsm["X_pca"] = planted.X.astype(np.float64)
+    mt.tl.phate(planted, knn=5, t=5, store_diffusion=True)
+    operator = planted.obsp["phate_diffusion"].toarray()
+    mt.tl.cluster(planted, method="leiden", neighbors_key="phate", graph="diffusion", resolution=resolution, seed=seed)
+    expected = _brieflow_leiden(operator, resolution, seed)
+    np.testing.assert_array_equal(planted.obs["cluster"].astype(int).to_numpy(), expected)
+    assert planted.obs["cluster"].dtype.name == "category"
+    assert planted.uns["cluster"]["params"] == {
+        "resolution": resolution,
+        "n_iterations": -1,
+        "random_state": seed,
+        "neighbors_key": "phate",
+        "graph": "diffusion",
+    }
+    # leidenalg numbers its communities from the largest, as Brieflow's labels are.
+    sizes = planted.obs["cluster"].value_counts().reindex(planted.obs["cluster"].cat.categories).to_numpy()
+    assert (np.diff(sizes) <= 0).all()
+
+
+def test_the_diffusion_graph_is_the_walk_with_its_self_loops(planted):
+    planted.obsm["X_pca"] = planted.X.astype(np.float64)
+    mt.tl.phate(planted, knn=5, t=5, store_diffusion=True)
+    walk = planted.obsp["phate_diffusion"]
+    kernel = planted.obsp["phate_connectivities"] + sp.eye(planted.n_obs)
+    np.testing.assert_allclose(walk.sum(axis=1), 1.0, rtol=1e-12)
+    np.testing.assert_allclose(walk.toarray(), kernel.toarray() / kernel.sum(axis=1), rtol=1e-12)
+    assert planted.uns["phate"]["diffusion_key"] == "phate_diffusion"
+
+
+def test_leiden_on_the_connectivities_is_unchanged_and_takes_a_seed(planted):
+    planted.obsm["X_pca"] = planted.X.astype(np.float64)
+    mt.tl.phate(planted, knn=5, t=5)
+    default = mt.tl.cluster(planted, method="leiden", neighbors_key="phate", copy=True)
+    seeded = mt.tl.cluster(planted, method="leiden", neighbors_key="phate", seed=0, copy=True)
+    np.testing.assert_array_equal(default.obs["cluster"].to_numpy(), seeded.obs["cluster"].to_numpy())
+    again = mt.tl.cluster(planted, method="leiden", neighbors_key="phate", seed=3, copy=True)
+    np.testing.assert_array_equal(
+        again.obs["cluster"].to_numpy(),
+        mt.tl.cluster(planted, method="leiden", neighbors_key="phate", seed=3, copy=True).obs["cluster"].to_numpy(),
+    )
+    built = mt.tl.cluster(planted, use_rep=None, method="leiden", seed=5, copy=True)
+    assert built.uns["cluster"]["params"]["random_state"] == 5
+
+
+def test_the_diffusion_graph_needs_its_record_and_a_valid_seed(planted):
+    planted.obsm["X_pca"] = planted.X.astype(np.float64)
+    mt.tl.phate(planted, knn=5, t=5)
+    assert "phate_diffusion" not in planted.obsp and "diffusion_key" not in planted.uns["phate"]
+    with pytest.raises(KeyError, match="store_diffusion=True"):
+        mt.tl.cluster(planted, method="leiden", neighbors_key="phate", graph="diffusion")
+    with pytest.raises(ValueError, match="neighbors_key"):
+        mt.tl.cluster(planted, method="leiden", graph="diffusion")
+    with pytest.raises(ValueError, match="graph must be one of"):
+        mt.tl.cluster(planted, method="leiden", neighbors_key="phate", graph="kernel")
+    for seed in (-1, 2**31, 1.5, True):
+        with pytest.raises(ValueError, match="seed"):
+            mt.tl.cluster(planted, method="leiden", neighbors_key="phate", seed=seed)
