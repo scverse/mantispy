@@ -376,17 +376,19 @@ def sphere(
     return None
 
 
-def _centre_scale(block: np.ndarray, where: str = "") -> tuple[np.ndarray, np.ndarray]:
+def _centre_scale(block: np.ndarray, where: str = "", resolution: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """The mean and spread of the reference rows, which every row is centred and scaled by.
 
     The spread is the population standard deviation, as sklearn's ``StandardScaler`` computes it.
     A dimension with no spread among the reference rows is left on its own scale rather than divided by zero, and warns.
 
     "No spread" is read against the resolution of the values rather than as an exact zero, since a dimension an embedding is constant in still carries the rounding of the rotation that built it.
+    That rounding is relative to each dimension's own values, unless the dimensions are coordinates of one space, where it is relative to the rows' length and ``resolution`` gives it.
 
     Args:
         block: The reference rows.
         where: Names the batch in the warning, when the reference rows are one batch's.
+        resolution: A spread at or below which every dimension has none, whatever its own values.
 
     Returns:
         ``(centre, scale)``, with a scale of one for a dimension that has no spread.
@@ -394,7 +396,7 @@ def _centre_scale(block: np.ndarray, where: str = "") -> tuple[np.ndarray, np.nd
     centre = block.mean(axis=0)
     scale = block.std(axis=0, ddof=0)
     # The tolerance scales with the row count because the rounding error in a standard deviation grows with its rows.
-    degenerate = scale <= block.shape[0] * np.finfo(scale.dtype).eps * np.abs(block).max(axis=0)
+    degenerate = scale <= np.maximum(block.shape[0] * np.finfo(scale.dtype).eps * np.abs(block).max(axis=0), resolution)
     if (no_spread := int(degenerate.sum())) > 0:
         get_logger().info(
             "tvn: %d of %d dimension(s) have no spread among the %d reference row(s)%s and stay unscaled",
@@ -454,6 +456,11 @@ def _fit_tvn(
 
     centre, scale = _centre_scale(controls)
     values = (controls - centre) / scale
+    # Every component is a coordinate of these rows in one orthonormal basis, so the rounding the rotation leaves in
+    # a component is relative to the rows' length, not to its own values: a direction the controls do not span, such
+    # as the last of n controls in more than n - 1 dimensions, holds only that rounding.
+    longest = float(np.sqrt(np.einsum("ij,ij->i", values, values).max()))
+    resolution = max(values.shape) * np.finfo(np.float64).eps * longest
     solver = pca_solver(values.shape[0], values.shape[1], svd_solver, fallback="auto")
     rotation = PCA(svd_solver=solver).fit(values)
     values = rotation.transform(values)
@@ -470,28 +477,38 @@ def _fit_tvn(
                 "and aligning a batch needs at least 2 to estimate its covariance. Drop that batch, or "
                 "check that the platemap labels its controls."
             )
+        # Centred on their own mean, n rows span at most n - 1 directions, so a covariance of full rank needs more
+        # rows than components.
         if rows.size <= values.shape[1]:
             thin.append(f"{key!r} ({rows.size})")
-        batch_centre, batch_scale = _centre_scale(values[rows], where=f" of batch {key!r}")
+        batch_centre, batch_scale = _centre_scale(values[rows], where=f" of batch {key!r}", resolution=resolution)
         values[rows] = (values[rows] - batch_centre) / batch_scale
         rescale.append((batch_centre, batch_scale))
 
     if thin:
         get_logger().warning(
-            "tvn: %d batch(es) have no more reference rows than the %d components (%s)",
+            "tvn: %d batch(es) have no more reference rows than the %d components, so they are centred and scaled "
+            "but not covariance-aligned (%s)",
             len(thin),
             values.shape[1],
             ", ".join(thin[:3]) + (", ..." if len(thin) > 3 else ""),
-            deep="their empty directions are amplified, so reduce to fewer components or pool the smaller batches",
+            deep="reduce to fewer components or pool the smaller batches to align them",
         )
+        get_logger().debug("tvn: batches not covariance-aligned: %s", ", ".join(thin))
 
-    target = _symmetric_power(_regularized_covariance(values, epsilon), 0.5)
-    whiten = [_symmetric_power(_regularized_covariance(values[rows], epsilon), -0.5) for rows in members]
+    aligned_batches = [rows.size > values.shape[1] for rows in members]
+    target = _symmetric_power(_regularized_covariance(values, epsilon), 0.5) if any(aligned_batches) else None
+    whiten = [
+        _symmetric_power(_regularized_covariance(values[rows], epsilon), -0.5) if aligned else None
+        for rows, aligned in zip(members, aligned_batches, strict=True)
+    ]
 
     def align(batch: int, block: np.ndarray) -> np.ndarray:
         aligned = rotation.transform((block.astype(np.float64) - centre) / scale)
         batch_centre, batch_scale = rescale[batch]
         aligned = (aligned - batch_centre) / batch_scale
+        if whiten[batch] is None:
+            return aligned
         return aligned @ whiten[batch] @ target
 
     return align, int(rotation.n_components_)
@@ -523,8 +540,9 @@ def tvn(
             Fitting the rotation on the controls of a wide feature matrix is expensive, so the default expects a reduction first, normally :func:`scanpy.pp.pca`.
             On a large screen give that call ``svd_solver="covariance_eigh"``: with many more cells than features it decomposes the small feature covariance and keeps the reduction bounded in memory, where the default solver decomposes the whole matrix.
         key_added: ``obsm`` key for the result.
-        epsilon: Added to the diagonal of every covariance before it is inverted.
+        epsilon: Added to the diagonal of every covariance before it is inverted: that of each batch aligned by CORAL, and the pooled one it is recoloured with.
             The profiles are on the controls' own scale by then, so their variances are near one and the reference value of 0.5 is a substantial shrink toward isotropy.
+            A batch with too few controls to align is not touched by it, so ``0`` works when every batch that is aligned has a covariance of full rank.
         svd_solver: How the control rotation is decomposed. ``None`` eigendecomposes the feature covariance when there are many more controls than components and otherwise uses scikit-learn's default; any scikit-learn solver name forces one. The rotation matches either way.
         copy: Return a modified copy instead of writing in place.
 
@@ -535,7 +553,7 @@ def tvn(
     Raises:
         KeyError: ``obs`` has no column ``batch_key`` or no column named by ``reference``, or ``obsm`` holds nothing under ``use_rep``.
         ValueError: ``reference`` selects no rows, or fewer than two in some batch, which leaves that batch's covariance undefined.
-        ValueError: A control covariance is singular even after ``epsilon``, so it cannot be inverted.
+        ValueError: The covariance of a batch with enough controls to align, or the pooled one, is singular even after ``epsilon``, so it cannot be inverted.
             Reachable by passing ``epsilon=0``.
 
     Notes:
@@ -552,7 +570,9 @@ def tvn(
         With ``use_rep=None`` on a lazy ``X``, only the control rows are read to fit, and the result stays lazy.
 
         What it needs is controls, per batch and not in total, because the covariance it whitens each batch by is estimated from that batch's controls alone.
-        A batch with fewer controls than the rotation has components cannot span the space, and the warning that says so is the sign to reduce to fewer components or to pool smaller batches together.
+        Centred on their own mean, ``n`` controls span at most ``n - 1`` directions, so a batch's covariance has full rank only with more controls than the rotation has components.
+        A batch with no more controls than components is centred and scaled on its controls but not aligned by CORAL, which would whiten directions its controls do not span, and a warning names it: reduce to fewer components or pool smaller batches to align it.
+        With no more controls in all than features the rotation keeps one direction the controls do not span; it holds rounding alone, so it is left unscaled in every batch rather than divided by that rounding.
     """
     # Checked before the rotation, which is the expensive part, so a mistyped column costs nothing.
     if batch_key not in adata.obs:

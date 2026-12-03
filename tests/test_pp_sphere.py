@@ -452,3 +452,79 @@ def test_tvn_auto_matches_the_full_solver_rotation():
     auto = mt.pp.tvn(adata, use_rep="X_pca", key_added="X_tvn", copy=True)
     full = mt.pp.tvn(adata, use_rep="X_pca", key_added="X_tvn", svd_solver="full", copy=True)
     np.testing.assert_allclose(auto.obsm["X_tvn"], full.obsm["X_tvn"], rtol=1e-5, atol=1e-5)
+
+
+def _tvn_by_hand(adata, epsilon=0.5):
+    """TVN written out: centre and scale on the controls, rotate onto their principal components, centre and scale
+    each batch on its controls, then CORAL each batch with more controls than components."""
+    from scipy.linalg import fractional_matrix_power
+    from sklearn.decomposition import PCA
+
+    x = np.asarray(adata.X, dtype=np.float64)
+    control = adata.obs["Metadata_Control_Type"].to_numpy() == "negcon"
+    batch = adata.obs["Metadata_Batch"].to_numpy()
+    x = (x - x[control].mean(axis=0)) / x[control].std(axis=0)
+    x = PCA(svd_solver="full").fit(x[control]).transform(x)
+    k = x.shape[1]
+    for b in np.unique(batch):
+        rows, ref = batch == b, (batch == b) & control
+        x[rows] = (x[rows] - x[ref].mean(axis=0)) / x[ref].std(axis=0)
+    target = fractional_matrix_power(np.cov(x[control], rowvar=False) + epsilon * np.eye(k), 0.5)
+    for b in np.unique(batch):
+        rows, ref = batch == b, (batch == b) & control
+        if ref.sum() > k:
+            source = fractional_matrix_power(np.cov(x[ref], rowvar=False) + epsilon * np.eye(k), -0.5)
+            x[rows] = x[rows] @ source @ target
+    return x
+
+
+def _thin_out(adata, batch, keep):
+    """Keep only ``keep`` controls in ``batch``, relabelling the rest as treated."""
+    control = adata.obs["Metadata_Control_Type"].to_numpy() == "negcon"
+    rows = np.flatnonzero(control & (adata.obs["Metadata_Batch"].to_numpy() == batch))
+    control[rows[keep:]] = False
+    adata.obs["Metadata_Control"] = control
+    adata.obs["Metadata_Control_Type"] = np.where(control, "negcon", "treatment")
+
+
+def test_tvn_aligns_every_batch_with_enough_controls_as_written_out():
+    adata = _batched(n_batches=3, per_batch=40, n_features=6)
+    adata.X = adata.X.astype(np.float64)  # the result keeps the matrix's precision
+    mt.pp.tvn(adata, use_rep=None, svd_solver="full")
+    np.testing.assert_allclose(adata.obsm["X_tvn"], _tvn_by_hand(adata), rtol=1e-9, atol=1e-9)
+
+
+def test_tvn_centres_and_scales_a_batch_too_thin_to_align_and_aligns_the_others(caplog):
+    """Six components: a batch of four controls spans at most three directions, so CORAL would whiten the rest."""
+    adata = _batched(n_batches=3, per_batch=40, n_features=6)
+    adata.X = adata.X.astype(np.float64)
+    _thin_out(adata, "B2", 4)
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.pp.tvn(adata, use_rep=None, svd_solver="full")
+    assert "1 batch(es) have no more reference rows than the 6 components, so they are centred" in caplog.text
+    assert "'B2' (4)" in caplog.text and "'B0'" not in caplog.text
+    aligned = adata.obsm["X_tvn"]
+    np.testing.assert_allclose(aligned, _tvn_by_hand(adata), rtol=1e-9, atol=1e-9)
+    assert np.isfinite(aligned).all() and np.abs(aligned).max() < 50
+    thin = (adata.obs["Metadata_Batch"] == "B2").to_numpy() & adata.obs["Metadata_Control"].to_numpy(dtype=bool)
+    np.testing.assert_allclose(aligned[thin].mean(axis=0), 0.0, atol=1e-12)
+    np.testing.assert_allclose(aligned[thin].std(axis=0), 1.0, rtol=1e-12)
+
+
+def test_tvn_with_no_more_controls_than_features_stays_on_the_controls_scale(caplog):
+    """Twelve controls in twenty features: the rotation keeps a twelfth direction they do not span, rounding alone.
+
+    Divided by its spread it came out near 1e15, and CORAL then spread it over every component.
+    """
+    adata = _batched(n_batches=2, per_batch=8, n_features=20)
+    with caplog.at_level(logging.INFO, logger="scverse.mantispy"):
+        mt.pp.tvn(adata, use_rep=None, epsilon=0.0)
+    aligned = adata.obsm["X_tvn"]
+    n_controls = int(adata.obs["Metadata_Control"].sum())
+    assert aligned.shape == (adata.n_obs, n_controls)
+    assert "2 batch(es) have no more reference rows than the 12 components" in caplog.text
+    assert re.search(r"1 of 12 dimension\(s\) have no spread among the 6 reference row\(s\) of batch 'B0'", caplog.text)
+    assert np.isfinite(aligned).all() and np.abs(aligned).max() < 50
+    # The controls hold only rounding there; the treated rows keep their own projection on it, unscaled.
+    control = adata.obs["Metadata_Control"].to_numpy(dtype=bool)
+    assert np.abs(aligned[control, -1]).max() < 1e-9
