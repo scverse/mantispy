@@ -1122,7 +1122,9 @@ def test_groups_that_share_only_some_labels_leave_out_all_of_them(caplog):
     )
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.tl.bootstrap_features(adata, test_reference=True, rtol=0.0)
+    # s0 to s7 are carried by twelve of the 32 control guides: nontargeting's eight and intergenic_0's four.
     assert "1 set(s) of reference groups share guide labels" in caplog.text
+    assert "up to 38% of a pool's control guides" in caplog.text
     ours = adata.uns["mantispy"]["bootstrap"]
     for labels, groups in (
         ([f"s{k}" for k in range(8)], ["nontargeting_0", "nontargeting_1", "intergenic_0"]),
@@ -1185,7 +1187,7 @@ def test_a_reference_group_of_every_control_guide_has_no_null(caplog, method, me
     )
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.tl.bootstrap_features(adata, test_reference=True, method=method, median=median)
-    assert "1 group(s) of reference cells hold every control guide of their pool" in caplog.text
+    assert "1 group(s) of reference cells have no control guide outside their own in their pool" in caplog.text
     assert _table(adata).loc["nontargeting"].isna().all()
     assert np.isfinite(_table(adata).loc["H"]).all()
 
@@ -1200,3 +1202,44 @@ def test_guide_qc_reads_a_result_with_reference_groups_as_it_reads_one_without()
     with_reference = adata.uns["mantispy"]["guide_qc"]
     genes = with_reference.loc[~with_reference["group"].str.contains("nontargeting")].reset_index(drop=True)
     pd.testing.assert_frame_equal(genes, without.reset_index(drop=True), check_exact=True)
+
+
+def _index_label_screen(rng, conditions):
+    """Pseudo-genes whose guides are labelled by their index within it, sg0 to sg3, in each of ``conditions``.
+
+    ``conditions`` maps a condition to whether its pseudo-genes use index labels or labels of their own.
+    """
+    groups = []
+    for condition, by_index in conditions.items():
+        for i in range(4):
+            labels = [f"sg{k}" for k in range(4)] if by_index else [f"{condition}{4 * i + k}" for k in range(4)]
+            groups += [(f"nontargeting_{i}", label, int(rng.integers(5, 40)), 0.0, condition) for label in labels]
+        groups += [("H", f"h{i}", int(rng.integers(5, 40)), 0.8, condition) for i in range(4)]
+    adata = _cells(groups, rng, n_features=3, guide_sd=0.3)
+    adata.obs["Metadata_Control_Type"] = np.where(
+        adata.obs["Metadata_Gene"].str.startswith("nontargeting"), "negcon", "treatment"
+    )
+    return adata
+
+
+def test_guide_labels_that_repeat_across_every_reference_group_raise():
+    """Every pseudo-gene carries sg0 to sg3, so every one leaves out all control guides and has none to be tested against."""
+    adata = _index_label_screen(np.random.default_rng(30), {"a": True})
+    with pytest.raises(ValueError, match="labels repeat across the groups of reference cells"):
+        mt.tl.bootstrap_features(adata, test_reference=True)
+    mt.tl.bootstrap_features(adata)
+
+
+def test_reference_groups_left_with_no_null_are_counted_and_nan(caplog):
+    """Index labels in condition a empty the null of its four pseudo-genes; condition b's have labels of their own."""
+    import logging
+
+    adata = _index_label_screen(np.random.default_rng(31), {"a": True, "b": False})
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.tl.bootstrap_features(adata, test_reference=True, **_SCOPES["within_group"])
+    assert "4 group(s) of reference cells have no control guide outside their own in their pool" in caplog.text
+    table = _table(adata)
+    for i in range(4):
+        assert table.loc[f"('nontargeting_{i}', 'a')"].isna().all()
+        assert np.isfinite(table.loc[f"('nontargeting_{i}', 'b')"]).all()
+    assert np.isfinite(table.loc["('H', 'a')"]).all()
