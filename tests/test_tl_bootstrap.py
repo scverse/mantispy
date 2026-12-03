@@ -909,3 +909,139 @@ def test_an_infinite_value_raises(value):
     adata.X[0, 0] = value
     with pytest.raises(ValueError, match="infinite values"):
         mt.tl.bootstrap_features(adata)
+
+
+def _pseudogene_screen(rng, n_controls=24, per_pseudogene=4, missing=0.0, conditions="a"):
+    """Genes, one shifted, and control guides grouped into pseudo-genes, in each condition."""
+    groups = []
+    for condition in conditions:
+        groups += [(f"nontargeting_{i // per_pseudogene}", f"nt{i}", int(rng.integers(5, 40)), 0.0, condition)
+                   for i in range(n_controls)]  # fmt: skip
+        groups += [("G", f"g{i}", int(rng.integers(5, 40)), 0.0, condition) for i in range(3)]
+        groups += [("H", f"h{i}", int(rng.integers(5, 40)), 0.8, condition) for i in range(4)]
+        groups += [("K", "k0", 7, 0.0, condition)]
+    adata = _cells(groups, rng, n_features=3, guide_sd=0.3)
+    adata.obs["Metadata_Control_Type"] = np.where(
+        adata.obs["Metadata_Gene"].str.startswith("nontargeting"), "negcon", "treatment"
+    )
+    if missing:
+        x = np.asarray(adata.X).copy()
+        x[rng.random(x.shape) < missing] = np.nan
+        adata.X = x
+    return adata
+
+
+_TEST_REFERENCE_CASES = [
+    pytest.param(method, median, id=f"{method}-{median}")
+    for method in ("stouffer", "order", "fisher", "median")
+    for median in ("lower", "midpoint")
+]
+
+
+def _rows(adata, key, groups):
+    frame = adata.uns["mantispy"][key]
+    columns = [c for c in ("group", "replicate", "feature", "effect", "pvalue") if c in frame]
+    return frame.loc[frame["group"].isin(groups), columns].reset_index(drop=True)
+
+
+@pytest.mark.parametrize(("method", "median"), _TEST_REFERENCE_CASES)
+@pytest.mark.parametrize("missing", [0.0, 0.15])
+def test_test_reference_leaves_every_other_group_as_it_was(method, median, missing):
+    adata = _pseudogene_screen(np.random.default_rng(21), missing=missing)
+    kwargs = {"method": method, "median": median, "rtol": 0.0 if median == "midpoint" else 1e-5}
+    mt.tl.bootstrap_features(adata, key_added="off", **kwargs)
+    mt.tl.bootstrap_features(adata, key_added="on", test_reference=True, **kwargs)
+    genes = ["G", "H", "K"]
+    for key in ("", "_guides"):
+        pd.testing.assert_frame_equal(_rows(adata, f"off{key}", genes), _rows(adata, f"on{key}", genes))
+    assert set(adata.uns["mantispy"]["off"]["group"]) == set(genes)
+    assert set(adata.uns["mantispy"]["on"]["group"]) == set(genes) | {f"nontargeting_{i}" for i in range(6)}
+
+
+@pytest.mark.parametrize(("method", "median"), _TEST_REFERENCE_CASES)
+@pytest.mark.parametrize(
+    "scope",
+    [
+        pytest.param({}, id="pooled"),
+        pytest.param(
+            {
+                "groupby": ["Metadata_Gene", "Metadata_Treatment"],
+                "control_scope": "within_group",
+                "condition": "Metadata_Treatment",
+            },
+            id="within_group",
+        ),
+    ],
+)
+def test_a_pseudogene_is_tested_as_if_its_guides_were_taken_out_of_the_reference(method, median, scope):
+    conditions = "ab" if scope else "a"
+    adata = _pseudogene_screen(np.random.default_rng(22), missing=0.1, conditions=conditions)
+    kwargs = {"method": method, "median": median, "rtol": 0.0, **scope}
+    mt.tl.bootstrap_features(adata, test_reference=True, **kwargs)
+    left_out = adata.uns["mantispy"]["bootstrap"]
+    left_out_guides = adata.uns["mantispy"]["bootstrap_guides"]
+    for pseudogene in ("nontargeting_0", "nontargeting_4"):
+        for condition in conditions:
+            removed = adata.copy()
+            cells = (removed.obs["Metadata_Gene"] == pseudogene) & (removed.obs["Metadata_Treatment"] == condition)
+            removed.obs["Metadata_Control_Type"] = np.where(cells, "treatment", removed.obs["Metadata_Control_Type"])
+            mt.tl.bootstrap_features(removed, **kwargs)
+            group = f"('{pseudogene}', '{condition}')" if scope else pseudogene
+            for ours, theirs in (
+                (left_out, removed.uns["mantispy"]["bootstrap"]),
+                (left_out_guides, removed.uns["mantispy"]["bootstrap_guides"]),
+            ):
+                a = ours[ours["group"] == group].reset_index(drop=True)
+                b = theirs[theirs["group"] == group].reset_index(drop=True)
+                assert len(a) == len(b) > 0
+                # The left-out pool lists the same control guides in another order, so sums round differently.
+                np.testing.assert_allclose(a["pvalue"], b["pvalue"], rtol=1e-12, atol=1e-15)
+                np.testing.assert_array_equal(a["effect"].to_numpy(), b["effect"].to_numpy())
+
+
+@pytest.mark.parametrize("method", ["stouffer", "order", "fisher", "median"])
+def test_pseudogenes_of_control_guides_are_called_at_the_nominal_rate(method):
+    """Control guides grouped four to a pseudo-gene, each tested against the control guides outside it."""
+    rng = np.random.default_rng(0)
+    groups = [(f"nontargeting_{i // 4}", f"nt{i}", int(rng.integers(30, 90)), 0.0, "a") for i in range(120)]
+    adata = _cells(groups, rng, n_features=40, guide_sd=0.3)
+    adata.obs["Metadata_Control_Type"] = "negcon"
+    mt.tl.bootstrap_features(adata, method=method, test_reference=True)
+    for key in ("bootstrap", "bootstrap_guides"):
+        pvalues = adata.uns["mantispy"][key]["pvalue"].to_numpy()
+        assert np.isfinite(pvalues).all()
+        assert 0.025 < (pvalues < 0.05).mean() < 0.085
+        assert 0.4 < pvalues.mean() < 0.6
+
+
+def test_test_reference_refuses_a_mixed_group_and_a_scope_without_reference():
+    adata = _pseudogene_screen(np.random.default_rng(23))
+    with pytest.raises(ValueError, match="control_scope='within_perturbation'"):
+        mt.tl.bootstrap_features(
+            adata,
+            test_reference=True,
+            groupby=["Metadata_Gene", "Metadata_Treatment"],
+            control_scope="within_perturbation",
+            condition="Metadata_Treatment",
+            reference_condition="a",
+        )
+    adata.obs["Metadata_Control_Type"] = np.where(
+        adata.obs["Metadata_sgRNA"] == "g0", "negcon", adata.obs["Metadata_Control_Type"]
+    )
+    with pytest.raises(ValueError, match="hold both reference and other cells, such as 'G'"):
+        mt.tl.bootstrap_features(adata, test_reference=True)
+    mt.tl.bootstrap_features(adata)
+
+
+def test_a_reference_group_of_every_control_guide_has_no_null(caplog):
+    import logging
+
+    adata = _pseudogene_screen(np.random.default_rng(24))
+    adata.obs["Metadata_Gene"] = np.where(
+        adata.obs["Metadata_Gene"].str.startswith("nontargeting"), "nontargeting", adata.obs["Metadata_Gene"]
+    )
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.tl.bootstrap_features(adata, test_reference=True)
+    assert "1 group(s) of reference cells hold every control guide of their pool" in caplog.text
+    assert _table(adata).loc["nontargeting"].isna().all()
+    assert np.isfinite(_table(adata).loc["H"]).all()
