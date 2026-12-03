@@ -117,7 +117,9 @@ def _stability_cut(
     return parts[best], float(grid[best]), float(smooth[best])
 
 
-def _leiden_on_diffusion(adata: AnnData, operator: Any, resolution: float, seed: int, key_added: str) -> None:
+def _leiden_on_diffusion(
+    adata: AnnData, operator: Any, resolution: float, seed: int, key_added: str, neighbors_key: str
+) -> None:
     """Partition the symmetrised diffusion operator, self-loops kept, as ``leidenalg`` does Brieflow's.
 
     The graph holds each pair once and each self-loop once, the graph :meth:`igraph.Graph.Weighted_Adjacency` builds
@@ -148,7 +150,13 @@ def _leiden_on_diffusion(adata: AnnData, operator: Any, resolution: float, seed:
     labels = np.asarray(partition.membership)
     adata.obs[key_added] = pd.Categorical(labels.astype(str), categories=[str(c) for c in range(labels.max() + 1)])
     adata.uns[key_added] = {
-        "params": {"resolution": resolution, "n_iterations": -1, "random_state": int(seed), "graph": "diffusion"},
+        "params": {
+            "resolution": resolution,
+            "n_iterations": -1,
+            "random_state": int(seed),
+            "neighbors_key": neighbors_key,
+            "graph": "diffusion",
+        },
         "modularity": float(partition.modularity),
     }
 
@@ -187,7 +195,7 @@ def cluster(
             Mutually exclusive with ``distance_cut``; ``method="hierarchical"`` only.
         criterion: Which score picks the automatic cut for ``method="hierarchical"``: ``"silhouette"`` (the default) keeps the cut with the best silhouette, ``"stability"`` keeps the cut whose cluster membership is most stable across nearby heights.
             Ignored when ``distance_cut`` or ``n_clusters`` is given, or when ``method != "hierarchical"``.
-        resolution: Passed to :func:`scanpy.tl.leiden` for ``method="leiden"``.
+        resolution: The Leiden resolution for ``method="leiden"``, passed to :func:`scanpy.tl.leiden`, or to ``leidenalg`` with ``graph="diffusion"``; higher values give more clusters.
         key_added: ``obs`` column the labels are written to.
         copy: Return a modified copy instead of mutating in place.
         stability_window: Optional ``(low, high)`` height band the ``criterion="stability"`` sweep is restricted to, in the same height units as ``distance_cut`` (for ``metric="correlation"``, height is ``1 - correlation``, so the correlation window 0.4 to 0.7 is ``(0.3, 0.6)``).
@@ -206,8 +214,15 @@ def cluster(
             the graph and partition of Brieflow's PHATE clustering, which needs the ``leidenalg`` package.
             The two graphs weigh the same neighbours differently, so one resolution can give a different number of
             clusters on each; on this one the clusters are numbered from the largest.
+            The labels equal Brieflow's for the same graph, resolution and seed only under the same ``leidenalg``
+            version: 0.11 and 0.12 partition the same graph with the same seed differently.
+            Brieflow's ``phate.PHATE`` also reduces an input of more than 100 columns to 100 by a randomised PCA
+            before it builds the graph, a step :func:`~mantispy.tl.phate` does not take, so on a wider input the graphs
+            differ; the labels were checked equal on inputs of at most 100 columns and fewer rows than ``n_landmark``.
         seed: Seed for ``method="leiden"``, an integer in ``[0, 2**31)``: for the neighbour search and Leiden, or
             ``leidenalg`` on ``graph="diffusion"``.
+            The bound is below :func:`~mantispy.tl.phate`'s ``2**32`` because ``leidenalg`` before 0.12 takes only a
+            signed 32-bit seed.
             ``0``, the default, is scanpy's own.
             ``method="hierarchical"`` has no randomness.
 
@@ -275,7 +290,7 @@ def cluster(
                 )
                 raise KeyError(f"uns has no graph {neighbors_key!r} with its {graph}; {hint}")
             if graph == "diffusion":
-                _leiden_on_diffusion(adata, adata.obsp[obsp_key], resolution, seed, key_added)
+                _leiden_on_diffusion(adata, adata.obsp[obsp_key], resolution, seed, key_added, neighbors_key)
                 _warn_if_degenerate(adata.obs[key_added].to_numpy())
                 return None
             graph_args = {"use": f"obsp.{obsp_key}"}

@@ -308,6 +308,7 @@ def test_leiden_on_the_diffusion_operator_partitions_as_brieflow_does(planted, r
         "resolution": resolution,
         "n_iterations": -1,
         "random_state": seed,
+        "neighbors_key": "phate",
         "graph": "diffusion",
     }
     # leidenalg numbers its communities from the largest, as Brieflow's labels are.
