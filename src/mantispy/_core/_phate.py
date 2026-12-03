@@ -699,15 +699,15 @@ def kmeans(x: np.ndarray, n_clusters: int, seed: int, max_iter: int = 20) -> np.
 
     The seeds come from a subsample of three rows per cluster, which spreads the starts at a fraction of the cost of seeding on every row.
     Landmarks need a good partition, not a converged one, so the rounds stop once at most one row in a thousand moves.
+    A centre that loses all its rows moves to the row farthest from its centre.
     """
     from fast_array_utils.cluster import kmeans as _kmeans
 
-    x = np.ascontiguousarray(x, dtype=np.float64)
     n = x.shape[0]
-    result = _kmeans(
-        x, n_clusters, rng=seed, max_iter=max_iter, seed_sample=min(n, 3 * n_clusters), max_moved=n // 1000
-    )
-    return np.asarray(result.labels, dtype=np.int64)
+    # tol=0: no stop on how far the centres moved, so the rounds and the max_moved rule above are the only stops.
+    return _kmeans(
+        x, n_clusters, rng=seed, max_iter=max_iter, tol=0.0, seed_sample=min(n, 3 * n_clusters), max_moved=n // 1000
+    ).labels
 
 
 def _orthonormal(block: np.ndarray) -> np.ndarray:
