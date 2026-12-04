@@ -455,7 +455,10 @@ def _fit_tvn(
     centre, scale = _centre_scale(controls)
     values = (controls - centre) / scale
     solver = pca_solver(values.shape[0], values.shape[1], svd_solver, fallback="auto")
-    rotation = PCA(svd_solver=solver).fit(values)
+    # Centred, n controls span at most n - 1 directions; a further component would hold rounding alone, and the
+    # per-batch scaling would divide the treated rows by it. With more controls than features, scikit-learn's default.
+    n_components = values.shape[0] - 1 if values.shape[0] <= values.shape[1] else None
+    rotation = PCA(n_components=n_components, svd_solver=solver).fit(values)
     values = rotation.transform(values)
 
     # The two passes cannot be merged: the target below is taken from every control row after the first pass rewrote them.
@@ -539,7 +542,7 @@ def tvn(
             Reachable by passing ``epsilon=0``.
 
     Notes:
-        The rotation is fitted on the controls, so it keeps ``min(n_controls, n_features)`` components.
+        The rotation is fitted on the controls, so it keeps ``min(n_controls - 1, n_features)`` components, as many as the centred controls span.
         With fewer controls than features the result is narrower than the input, which is why this writes ``obsm`` and never ``X``: ``var`` would no longer describe the columns.
 
         Batch correction methods disagree with each other often enough that one metric is not evidence.

@@ -309,18 +309,20 @@ def test_a_float_epsilon_is_unchanged_and_records_no_sweep():
     assert "sphere_epsilon" not in reference.uns.get("mantispy", {})
 
 
-def test_tvn_keeps_one_component_per_control_when_the_controls_are_few(caplog):
+def test_tvn_keeps_only_the_components_the_controls_span_when_they_are_few(caplog):
     """The rotation is fitted on the controls, so a control-poor screen comes back narrower than it went in.
 
     That is why this writes obsm: var would no longer describe the columns.
-    Nine controls per batch against eighteen components is also the case the warning is for: the directions a batch's controls do not span have spread that is tiny rather than zero, so the check inside _centre_scale never fires and they are divided by it anyway.
+    Eighteen centred controls span seventeen directions; an eighteenth component would hold rounding alone, and dividing
+    the treated rows by that spread gave values near 1e16.
+    Nine controls per batch against seventeen components is also the case the warning is for.
     """
     adata = _batched(n_batches=2, per_batch=12, n_features=20)
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.pp.tvn(adata, use_rep=None)
-    assert "no more reference rows than the 18 components" in caplog.text
-    assert adata.obsm["X_tvn"].shape == (adata.n_obs, int(adata.obs["Metadata_Control"].sum()))
-    assert np.isfinite(adata.obsm["X_tvn"]).all()
+    assert "no more reference rows than the 17 components" in caplog.text
+    assert adata.obsm["X_tvn"].shape == (adata.n_obs, int(adata.obs["Metadata_Control"].sum()) - 1)
+    assert np.abs(adata.obsm["X_tvn"]).max() < 1e3
 
 
 def test_tvn_reads_the_default_representation_and_can_leave_the_original_alone():
