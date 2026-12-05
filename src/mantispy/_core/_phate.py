@@ -694,66 +694,20 @@ def smacof(distances: np.ndarray, init: np.ndarray, max_iter: int = 300, tol: fl
     return current
 
 
-@njit(parallel=True, cache=True, nogil=True)
-def _nearest_centre(gram: np.ndarray, sizes: np.ndarray, labels: np.ndarray) -> None:
-    """Each row's nearest centre, from its inner products with the centres and their squared norms."""
-    n_rows, m = gram.shape
-    n_chunks = min(N_CHUNKS, n_rows)
-    for chunk in prange(n_chunks):
-        for r in range(chunk * n_rows // n_chunks, (chunk + 1) * n_rows // n_chunks):
-            best, best_c = np.inf, 0
-            for c in range(m):
-                d = sizes[c] - 2.0 * gram[r, c]
-                if d < best:
-                    best, best_c = d, c
-            labels[r] = best_c
-
-
-@njit(parallel=True, cache=True, nogil=True)
-def _recentre(x: np.ndarray, order: np.ndarray, offsets: np.ndarray, centres: np.ndarray) -> None:
-    """Each centre to the mean of its rows, which ``order`` lists grouped by centre; an empty centre stays put."""
-    m, d = centres.shape
-    for c in prange(m):
-        start, stop = offsets[c], offsets[c + 1]
-        if stop == start:
-            continue
-        for f in range(d):
-            total = 0.0
-            for p in range(start, stop):
-                total += x[order[p], f]
-            centres[c, f] = total / (stop - start)
-
-
 def kmeans(x: np.ndarray, n_clusters: int, seed: int, max_iter: int = 20) -> np.ndarray:
     """Lloyd's k-means from k-means++ seeds, until almost no row changes centre or ``max_iter`` rounds.
 
-    Each assignment takes the distances to the centres from one matrix product per block of rows.
+    The seeds come from a subsample of three rows per cluster, which spreads the starts at a fraction of the cost of seeding on every row.
+    Landmarks need a good partition, not a converged one, so the rounds stop once at most one row in a thousand moves.
+    A centre that loses all its rows moves to the row farthest from its centre.
     """
-    from sklearn.cluster import kmeans_plusplus
+    from fast_array_utils.cluster import kmeans as _kmeans
 
-    from mantispy._core._numba import group_offsets
-
-    x = np.ascontiguousarray(x, dtype=np.float64)
     n = x.shape[0]
-    # k-means++ seeds on a subsample: spread-out starts at a fraction of the cost of seeding on every row.
-    sample = np.sort(np.random.default_rng(seed).choice(n, size=min(n, 3 * n_clusters), replace=False))
-    centres = np.ascontiguousarray(kmeans_plusplus(x[sample], n_clusters, random_state=seed)[0])
-    labels = np.full(n, -1, dtype=np.int64)
-    block = max(1, _BLOCK_ENTRIES // n_clusters)
-    gram = np.empty((min(block, n), n_clusters), dtype=np.float64)
-    for _ in range(max_iter):
-        previous = labels.copy()
-        sizes = np.einsum("ij,ij->i", centres, centres)
-        for lo in range(0, n, block):
-            out = gram[: min(block, n - lo)]
-            np.matmul(x[lo : lo + block], centres.T, out=out)
-            _nearest_centre(out, sizes, labels[lo : lo + block])
-        # Landmarks need a good partition, not a converged one: stop once almost no row moves.
-        if np.count_nonzero(labels != previous) <= n // 1000:
-            break
-        order, offsets = group_offsets(labels, n_clusters)
-        _recentre(x, order, offsets, centres)
-    return labels
+    # tol=0: no stop on how far the centres moved, so the rounds and the max_moved rule above are the only stops.
+    return _kmeans(
+        x, n_clusters, rng=seed, max_iter=max_iter, tol=0.0, seed_sample=min(n, 3 * n_clusters), max_moved=n // 1000
+    ).labels
 
 
 def _orthonormal(block: np.ndarray) -> np.ndarray:

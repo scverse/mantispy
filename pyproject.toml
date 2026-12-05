@@ -47,6 +47,9 @@ dynamic = [ "version" ]
 dependencies = [
   "anndata>=0.13",
   "decoupler>=2.3",
+  # PHATE's landmark k-means. TODO before the PR: replace the commit with the first release that ships
+  # fast_array_utils.cluster, e.g. "fast-array-utils[accel]>=1.7", and drop allow-direct-references below.
+  "fast-array-utils[accel] @ git+https://github.com/scverse/fast-array-utils@366ed0ec9c",
   "matplotlib>=3.9",
   "numba>=0.60",
   "numpy>=1.26",
@@ -143,6 +146,7 @@ typecheck = [
 # non-version tags in the repo are ignored; tag v0.1.0a1 and the build version follows.
 version.source = "vcs"
 version.raw-options.git_describe_command = "git describe --dirty --tags --long --match v*"
+metadata.allow-direct-references = true
 build.targets.sdist.exclude = [ "/docs", "/tests" ]
 envs.data.features = [ "spatial" ]
 envs.data.scripts.download = "python .scripts/ci/download_data.py {args}"
