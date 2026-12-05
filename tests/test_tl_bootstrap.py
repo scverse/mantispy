@@ -936,12 +936,30 @@ def test_calibration_tests_each_pseudogene_against_the_other_folds_control_guide
     np.testing.assert_allclose(table["qvalue"], stats.false_discovery_control(table["pvalue"]), rtol=1e-12)
 
 
-def test_calibration_needs_a_pseudogene_in_every_fold():
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({}, "pseudo-gene"),
+        ({"n_folds": 1}, "n_folds"),
+        ({"guides_per_group": 0}, "guides_per_group"),
+        ({"control_scope": "within_perturbation"}, "within_perturbation"),
+    ],
+)
+def test_calibration_refuses_inputs_it_cannot_check(kwargs, match):
     rng = np.random.default_rng(0)
     groups = [("nontargeting", f"nt{i}", 30, 0.0, "a") for i in range(5)]
     groups += [("g", f"g{i}", 30, 0.0, "a") for i in range(4)]
-    with pytest.raises(ValueError, match="pseudo-gene"):
-        mt.tl.bootstrap_calibration(_cells(groups, rng))
+    with pytest.raises(ValueError, match=match):
+        mt.tl.bootstrap_calibration(_cells(groups, rng), **kwargs)
+
+
+def test_calibration_without_tested_genes_needs_a_group_size():
+    rng = np.random.default_rng(0)
+    adata = _cells([("nontargeting", f"nt{i}", 30, 0.0, "a") for i in range(8)], rng)
+    with pytest.raises(ValueError, match="no gene is tested"):
+        mt.tl.bootstrap_calibration(adata)
+    mt.tl.bootstrap_calibration(adata, guides_per_group=4, match_cells=False)
+    assert adata.uns["mantispy"]["bootstrap_calibration"]["group"].nunique() == 2
 
 
 def test_calibration_keeps_control_guides_apart_that_share_a_label_across_control_genes():
@@ -962,6 +980,43 @@ def test_calibration_tests_pseudogene_guides_at_the_cell_counts_of_tested_guides
     groups += [("g", f"g{i}", 20 if i % 2 else 30, 0.0, "a") for i in range(4)]
     adata = _cells(groups, rng)
     mt.tl.bootstrap_calibration(adata)
-    assert set(adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]) <= {20, 30}
+    matched = adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]
+    assert len(matched) > 0 and set(matched) <= {20, 30}
     mt.tl.bootstrap_calibration(adata, match_cells=False)
     assert set(adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]) == {100}
+
+
+def test_calibration_keeps_every_cell_of_a_control_guide_smaller_than_all_tested_guides():
+    rng = np.random.default_rng(0)
+    groups = [("nontargeting", f"nt{i}", 10, 0.0, "a") for i in range(8)]
+    groups += [("g", f"g{i}", 20, 0.0, "a") for i in range(4)]
+    adata = _cells(groups, rng)
+    mt.tl.bootstrap_calibration(adata)
+    assert set(adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]) == {10}
+
+
+def test_calibration_leaves_a_feature_no_control_measures_nan():
+    rng = np.random.default_rng(0)
+    groups = [("nontargeting", f"nt{i}", 30, 0.0, "a") for i in range(8)]
+    groups += [("g", f"g{i}", 30, 0.0, "a") for i in range(4)]
+    adata = _cells(groups, rng)
+    adata.X[(adata.obs["Metadata_Control_Type"] == "negcon").to_numpy(), 0] = np.nan
+    mt.tl.bootstrap_calibration(adata)
+    table = adata.uns["mantispy"]["bootstrap_calibration"]
+    assert table.loc[table["feature"] == "Cells_Intensity_F0", "pvalue"].isna().all()
+    assert table.loc[table["feature"] != "Cells_Intensity_F0", "pvalue"].notna().all()
+
+
+def test_calibration_in_two_folds_matches_leaving_out_each_pseudogene_on_a_null_screen():
+    """Halving the controls barely moves the pseudo-genes' p-values, and both keep near the nominal rate."""
+    rng = np.random.default_rng(1)
+    groups = [("nontargeting", f"nt{i}", int(rng.integers(30, 90)), 0.0, "a") for i in range(120)]
+    groups += [(f"g{i // 4}", f"g{i}", int(rng.integers(30, 90)), 0.0, "a") for i in range(40)]
+    adata = _cells(groups, rng, n_features=20, guide_sd=0.3)
+    mt.tl.bootstrap_calibration(adata, key_added="halves")
+    mt.tl.bootstrap_calibration(adata, n_folds=30, key_added="own_out")
+    halves, own_out = adata.uns["mantispy"]["halves"], adata.uns["mantispy"]["own_out"]
+    pairs = halves.merge(own_out, on=["group", "feature"], suffixes=("_halves", "_own_out"))
+    assert stats.spearmanr(pairs["pvalue_halves"], pairs["pvalue_own_out"]).statistic > 0.9
+    for table in (halves, own_out):
+        assert 0.02 < (table["pvalue"] < 0.05).mean() < 0.085

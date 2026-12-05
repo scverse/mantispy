@@ -5,6 +5,7 @@ The guide null is the bootstrap of Brieflow (``workflow/lib/aggregate/bootstrap.
 
 from __future__ import annotations
 
+import logging
 from math import exp, expm1, lgamma, log, log1p
 from typing import TYPE_CHECKING, Any
 
@@ -1914,13 +1915,13 @@ def bootstrap_features(
 @inplace_or_copy(expects="object", record_by_key=True)
 def bootstrap_calibration(
     adata: AnnData,
-    groupby: str | list[str] = "Metadata_Gene",
+    groupby: str = "Metadata_Gene",
     replicate: str = "Metadata_sgRNA",
-    reference: str | None = "negcon",
+    reference: str = "negcon",
+    *,
     layer: str | None = None,
     key_added: str = "bootstrap_calibration",
     copy: bool = False,
-    *,
     guides_per_group: int | None = None,
     n_folds: int = 2,
     match_cells: bool = True,
@@ -1932,44 +1933,53 @@ def bootstrap_calibration(
     The control guides are dealt at random into pseudo-genes of ``guides_per_group`` guides, and the pseudo-genes into ``n_folds`` folds.
     Each fold's pseudo-genes are tested as genes against the control guides of the other folds, so no pseudo-gene's own cells are in its null.
     Control guides left over after the last full pseudo-gene are in the null of every fold.
-    On a calibrated test, about 5% of the pseudo-genes' p-values fall below 0.05.
+    On a calibrated test, about 5% of the pseudo-genes' p-values fall below 0.05, and a pseudo-gene is called at q < 0.05 about as often as the q-value promises.
 
-    How conservative the test is depends on a guide's cell count, so by default each pseudo-gene guide is tested on as many of its cells as a tested guide drawn at random has, and the rate is the one at the tested guides' sample sizes.
+    How conservative the test is depends on a guide's cell count, so by default each pseudo-gene guide is tested on as many of its cells as a tested guide of at most its size, drawn at random, has.
     Its cells all stay in the null of the other folds.
+
+    Pseudo-genes of non-targeting guides check the statistics alone: their guides don't cut DNA, so they carry none of the cutting toxicity or locus effects that the guides of a real gene share.
+    Pass cutting controls, such as guides against genes the cells don't express, as ``reference`` to include those.
 
     Args:
         adata: Single cells, as :func:`bootstrap_features` takes them.
-        groupby: ``obs`` column, or columns, naming each cell's gene; a pseudo-gene's name goes in the first.
+        groupby: ``obs`` column naming each cell's gene.
         replicate: ``obs`` column naming the guide.
         reference: The control cells: ``"negcon"``, or the name of a boolean ``obs`` column.
         layer: Layer to test instead of ``X``.
         key_added: Key in ``uns["mantispy"]`` for the results.
         copy: Return a modified copy instead of writing in place.
-        guides_per_group: Guides per pseudo-gene; ``None`` takes the median number of guides of the tested groups.
-        n_folds: Folds the pseudo-genes are split into; each fold is one call of :func:`bootstrap_features`.
-        match_cells: Test each pseudo-gene guide on a random subset of its cells as large as a random tested guide, rather than on all of them.
-        seed: Seed for dealing the guides into pseudo-genes.
-        **kwargs: Passed to :func:`bootstrap_features`, such as ``method``, ``median`` or ``control_scope``.
+        guides_per_group: Guides per pseudo-gene; ``None`` takes the median number of guides of the tested genes.
+        n_folds: Folds the pseudo-genes are split into, at least 2; each fold is one call of :func:`bootstrap_features`.
+        match_cells: Test each pseudo-gene guide on a random subset of its cells, as large as a random tested guide of at most its size, rather than on all of them.
+        seed: Seed for dealing the guides and subsetting their cells.
+        **kwargs: Passed to :func:`bootstrap_features`, such as ``method``, ``median`` or ``control_scope`` with ``condition``.
 
     Returns:
         ``None``, or the modified copy.
         Writes ``uns["mantispy"][key_added]`` and ``uns["mantispy"][key_added + "_guides"]``, the tables :func:`bootstrap_features` writes, for the pseudo-genes alone and with a ``fold`` column.
         Their q-values are taken over the pseudo-genes alone, so the q-values of the genes don't depend on this check.
+        A guide label that more than one control gene uses is written as ``gene/label``.
 
     Raises:
-        ValueError: The control guides make fewer pseudo-genes than ``n_folds``, ``match_cells`` meets no tested guide, or ``control_scope`` is ``"within_perturbation"``, which has no control guides.
+        ValueError: ``guides_per_group`` is below 1, ``n_folds`` below 2, no gene is tested to take ``guides_per_group`` or cell counts from, the control guides make fewer pseudo-genes than ``n_folds``, or ``control_scope`` is ``"within_perturbation"``, which has no control guides.
     """
     if kwargs.get("control_scope") == "within_perturbation":
         raise ValueError(
             "control_scope='within_perturbation' draws its null from each gene's own cells, not from control guides"
         )
-    by = [groupby] if isinstance(groupby, str) else list(groupby)
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be at least 2, so every fold has controls left to test against, got {n_folds}")
     obs = as_frame(adata.obs)
     is_control = reference_mask(adata, reference)
+    if not (~is_control).any() and (guides_per_group is None or match_cells):
+        raise ValueError("no gene is tested besides the controls, so pass guides_per_group and match_cells=False")
     if guides_per_group is None:
-        guides_per_group = int(obs.loc[~is_control].groupby(by, observed=True)[replicate].nunique().median())
-    # a guide is its group and its label, as in bootstrap_features, so labels that repeat across control genes stay apart
-    labels = group_codes(adata, [*by, replicate])[0]
+        guides_per_group = int(obs.loc[~is_control].groupby(groupby, observed=True)[replicate].nunique().median())
+    if guides_per_group < 1:
+        raise ValueError(f"guides_per_group must be at least 1, got {guides_per_group}")
+    # a guide is its gene and its label, as in bootstrap_features, so labels that repeat across control genes stay apart
+    labels = group_codes(adata, [groupby, replicate])[0]
     guides = np.unique(labels[is_control])
     n_groups = guides.size // guides_per_group
     if n_groups < n_folds:
@@ -1979,41 +1989,64 @@ def bootstrap_calibration(
         )
     rng = np.random.default_rng(seed)
     dealt = rng.permutation(guides)[: n_groups * guides_per_group]
-    group_of = dict(zip(dealt, np.arange(dealt.size) // guides_per_group, strict=True))
-    controls = adata[is_control].copy()
-    if guides.size > obs.loc[is_control, replicate].nunique():
-        own = as_frame(controls.obs)
-        controls.obs[replicate] = (own[by[0]].astype(str) + "/" + own[replicate].astype(str)).to_numpy()
-    group = np.array([group_of.get(label, -1) for label in labels[is_control]])
-    kept = np.ones(controls.n_obs, dtype=bool)
+    group_of = np.full(labels.max() + 1, -1)
+    group_of[dealt] = np.arange(dealt.size) // guides_per_group
+    own = labels[is_control]
+    group = group_of[own]
+
+    kept = np.ones(own.size, dtype=bool)
     if match_cells:
-        sizes = np.unique(labels[~is_control], return_counts=True)[1]
-        if sizes.size == 0:
-            raise ValueError("match_cells=True takes the cell counts of tested guides, and there are none")
-        own = labels[is_control]
-        for guide in dealt:
-            rows = np.flatnonzero(own == guide)
-            size = int(rng.choice(sizes))
-            if rows.size > size:
+        sizes = np.sort(np.unique(labels[~is_control], return_counts=True)[1])
+        order = np.argsort(own, kind="stable")
+        bounds = np.searchsorted(own[order], [dealt, dealt + 1])
+        for lo, hi in zip(*bounds, strict=True):
+            rows = order[lo:hi]
+            smaller = sizes[: np.searchsorted(sizes, rows.size, side="right")]
+            if smaller.size and (size := int(rng.choice(smaller))) < rows.size:
                 kept[rng.choice(rows, size=rows.size - size, replace=False)] = False
+
+    # only what the test reads, so no fold copies the rest of the object
+    columns = list(
+        dict.fromkeys([groupby, replicate, *(kwargs[key] for key in ("condition", "exclude") if kwargs.get(key))])
+    )
+    controls = AnnData(
+        get_matrix(adata, layer, rows=np.flatnonzero(is_control)),
+        obs=obs.loc[is_control, columns].copy(),
+        var=pd.DataFrame(index=adata.var_names),
+    )
+    if guides.size > obs.loc[is_control, replicate].nunique():
+        controls.obs[replicate] = (
+            controls.obs[groupby].astype(str) + "/" + controls.obs[replicate].astype(str)
+        ).to_numpy()
+    names = np.array([*(f"pseudo-gene {g}" for g in range(n_groups)), "control"])
+    logger = get_logger()
+    level = logger.logger.level
     tables, guide_tables = [], []
-    for fold in range(n_folds):
-        tested = (group >= 0) & (group % n_folds == fold)
-        controls.obs[by[0]] = np.where(tested, [f"pseudo-gene {g}" for g in group], "control")
-        controls.obs["_in_null"] = ~tested
-        fold_cells = controls[kept | ~tested].copy()
-        bootstrap_features(fold_cells, by, replicate, "_in_null", layer=layer, key_added="_fold", **kwargs)
-        store = fold_cells.uns["mantispy"]
-        tables.append(store["_fold"].assign(fold=fold))
-        guide_tables.append(store["_fold_guides"].assign(fold=fold))
+    try:
+        logger.logger.setLevel(max(logger.getEffectiveLevel(), logging.WARNING))  # one line for the check, not per fold
+        for fold in range(n_folds):
+            tested = (group >= 0) & (group % n_folds == fold)
+            controls.obs[groupby] = names[np.where(tested, group, n_groups)]
+            controls.obs["_in_null"] = ~tested
+            fold_cells = controls[kept | ~tested].copy()
+            bootstrap_features(fold_cells, groupby, replicate, "_in_null", key_added="_fold", **kwargs)
+            store = fold_cells.uns["mantispy"]
+            tables.append(store["_fold"].assign(fold=fold))
+            guide_tables.append(store["_fold_guides"].assign(fold=fold))
+    finally:
+        logger.logger.setLevel(level)
     store = adata.uns.setdefault("mantispy", {})
     for key, parts in [(key_added, tables), (f"{key_added}_guides", guide_tables)]:
         frame = pd.concat(parts, ignore_index=True)
         frame["qvalue"] = benjamini_hochberg(frame["pvalue"].to_numpy())
         store[key] = frame
-    get_logger().info(
-        "bootstrap_calibration: %.1f%% of %d pseudo-gene p-values below 0.05",
-        100 * float((store[key_added]["pvalue"] < 0.05).mean()),
-        len(store[key_added]),
+    table = store[key_added]
+    called = table.groupby("group")["qvalue"].min() < 0.05
+    logger.info(
+        "bootstrap_calibration: %.1f%% of %d pseudo-gene p-values below 0.05, %d of %d pseudo-genes called at q < 0.05",
+        100 * float((table["pvalue"].dropna() < 0.05).mean()),
+        int(table["pvalue"].notna().sum()),
+        int(called.sum()),
+        called.size,
     )
     return None
