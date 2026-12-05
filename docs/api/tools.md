@@ -47,6 +47,7 @@ Aggregate profiles and ask what the perturbations did.
    tl.wasserstein_features
    tl.differential_features
    tl.bootstrap_features
+   tl.bootstrap_calibration
    tl.feature_signature
    tl.cytotoxicity
 ```
