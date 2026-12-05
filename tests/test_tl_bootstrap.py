@@ -918,7 +918,7 @@ def test_calibration_tests_each_pseudogene_against_the_other_folds_control_guide
     groups = [("nontargeting", f"nt{i}", int(rng.integers(30, 60)), 0.0, "a") for i in range(17)]
     groups += [(f"g{i // 4}", f"g{i}", 40, 1.0, "a") for i in range(8)]
     adata = _cells(groups, rng)
-    mt.tl.bootstrap_calibration(adata)
+    mt.tl.bootstrap_calibration(adata, match_cells=False)
     table = adata.uns["mantispy"]["bootstrap_calibration"]
     guides = adata.uns["mantispy"]["bootstrap_calibration_guides"]
     # Four guides per pseudo-gene, as each gene has: 17 control guides make four, and one guide is in every null.
@@ -953,3 +953,15 @@ def test_calibration_keeps_control_guides_apart_that_share_a_label_across_contro
     mt.tl.bootstrap_calibration(adata)
     guides = adata.uns["mantispy"]["bootstrap_calibration_guides"]
     assert guides.groupby("group")["replicate"].nunique().eq(4).all() and guides["group"].nunique() == 4
+
+
+def test_calibration_tests_pseudogene_guides_at_the_cell_counts_of_tested_guides():
+    """Control guides of 100 cells against gene guides of 20 or 30: each pseudo-gene guide is tested on 20 or 30."""
+    rng = np.random.default_rng(0)
+    groups = [("nontargeting", f"nt{i}", 100, 0.0, "a") for i in range(16)]
+    groups += [("g", f"g{i}", 20 if i % 2 else 30, 0.0, "a") for i in range(4)]
+    adata = _cells(groups, rng)
+    mt.tl.bootstrap_calibration(adata)
+    assert set(adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]) <= {20, 30}
+    mt.tl.bootstrap_calibration(adata, match_cells=False)
+    assert set(adata.uns["mantispy"]["bootstrap_calibration_guides"]["n_cells"]) == {100}

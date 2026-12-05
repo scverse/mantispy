@@ -1923,6 +1923,7 @@ def bootstrap_calibration(
     *,
     guides_per_group: int | None = None,
     n_folds: int = 2,
+    match_cells: bool = True,
     seed: int = 0,
     **kwargs: Any,
 ) -> AnnData | None:
@@ -1932,6 +1933,9 @@ def bootstrap_calibration(
     Each fold's pseudo-genes are tested as genes against the control guides of the other folds, so no pseudo-gene's own cells are in its null.
     Control guides left over after the last full pseudo-gene are in the null of every fold.
     On a calibrated test, about 5% of the pseudo-genes' p-values fall below 0.05.
+
+    How conservative the test is depends on a guide's cell count, so by default each pseudo-gene guide is tested on as many of its cells as a tested guide drawn at random has, and the rate is the one at the tested guides' sample sizes.
+    Its cells all stay in the null of the other folds.
 
     Args:
         adata: Single cells, as :func:`bootstrap_features` takes them.
@@ -1943,6 +1947,7 @@ def bootstrap_calibration(
         copy: Return a modified copy instead of writing in place.
         guides_per_group: Guides per pseudo-gene; ``None`` takes the median number of guides of the tested groups.
         n_folds: Folds the pseudo-genes are split into; each fold is one call of :func:`bootstrap_features`.
+        match_cells: Test each pseudo-gene guide on a random subset of its cells as large as a random tested guide, rather than on all of them.
         seed: Seed for dealing the guides into pseudo-genes.
         **kwargs: Passed to :func:`bootstrap_features`, such as ``method``, ``median`` or ``control_scope``.
 
@@ -1952,7 +1957,7 @@ def bootstrap_calibration(
         Their q-values are taken over the pseudo-genes alone, so the q-values of the genes don't depend on this check.
 
     Raises:
-        ValueError: The control guides make fewer pseudo-genes than ``n_folds``, or ``control_scope`` is ``"within_perturbation"``, which has no control guides.
+        ValueError: The control guides make fewer pseudo-genes than ``n_folds``, ``match_cells`` meets no tested guide, or ``control_scope`` is ``"within_perturbation"``, which has no control guides.
     """
     if kwargs.get("control_scope") == "within_perturbation":
         raise ValueError(
@@ -1972,20 +1977,33 @@ def bootstrap_calibration(
             f"{guides.size} control guides make {n_groups} pseudo-gene(s) of {guides_per_group} guides, fewer than "
             f"n_folds={n_folds}"
         )
-    dealt = np.random.default_rng(seed).permutation(guides)[: n_groups * guides_per_group]
+    rng = np.random.default_rng(seed)
+    dealt = rng.permutation(guides)[: n_groups * guides_per_group]
     group_of = dict(zip(dealt, np.arange(dealt.size) // guides_per_group, strict=True))
     controls = adata[is_control].copy()
     if guides.size > obs.loc[is_control, replicate].nunique():
         own = as_frame(controls.obs)
         controls.obs[replicate] = (own[by[0]].astype(str) + "/" + own[replicate].astype(str)).to_numpy()
     group = np.array([group_of.get(label, -1) for label in labels[is_control]])
+    kept = np.ones(controls.n_obs, dtype=bool)
+    if match_cells:
+        sizes = np.unique(labels[~is_control], return_counts=True)[1]
+        if sizes.size == 0:
+            raise ValueError("match_cells=True takes the cell counts of tested guides, and there are none")
+        own = labels[is_control]
+        for guide in dealt:
+            rows = np.flatnonzero(own == guide)
+            size = int(rng.choice(sizes))
+            if rows.size > size:
+                kept[rng.choice(rows, size=rows.size - size, replace=False)] = False
     tables, guide_tables = [], []
     for fold in range(n_folds):
         tested = (group >= 0) & (group % n_folds == fold)
         controls.obs[by[0]] = np.where(tested, [f"pseudo-gene {g}" for g in group], "control")
         controls.obs["_in_null"] = ~tested
-        bootstrap_features(controls, by, replicate, "_in_null", layer=layer, key_added="_fold", **kwargs)
-        store = controls.uns["mantispy"]
+        fold_cells = controls[kept | ~tested].copy()
+        bootstrap_features(fold_cells, by, replicate, "_in_null", layer=layer, key_added="_fold", **kwargs)
+        store = fold_cells.uns["mantispy"]
         tables.append(store["_fold"].assign(fold=fold))
         guide_tables.append(store["_fold_guides"].assign(fold=fold))
     store = adata.uns.setdefault("mantispy", {})
