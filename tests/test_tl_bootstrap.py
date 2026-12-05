@@ -8,6 +8,7 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 import mantispy as mt
 from mantispy._core.schema import stamp
@@ -909,3 +910,46 @@ def test_an_infinite_value_raises(value):
     adata.X[0, 0] = value
     with pytest.raises(ValueError, match="infinite values"):
         mt.tl.bootstrap_features(adata)
+
+
+def test_calibration_tests_each_pseudogene_against_the_other_folds_control_guides():
+    """Each pseudo-gene's p-values equal those of relabelling its fold's guides as a gene and testing them by hand."""
+    rng = np.random.default_rng(0)
+    groups = [("nontargeting", f"nt{i}", int(rng.integers(30, 60)), 0.0, "a") for i in range(17)]
+    groups += [(f"g{i // 4}", f"g{i}", 40, 1.0, "a") for i in range(8)]
+    adata = _cells(groups, rng)
+    mt.tl.bootstrap_calibration(adata)
+    table = adata.uns["mantispy"]["bootstrap_calibration"]
+    guides = adata.uns["mantispy"]["bootstrap_calibration_guides"]
+    # Four guides per pseudo-gene, as each gene has: 17 control guides make four, and one guide is in every null.
+    assert table["group"].nunique() == 4 and guides.groupby("group")["replicate"].nunique().eq(4).all()
+    for _, fold in guides.groupby("fold"):
+        manual = adata[adata.obs["Metadata_Gene"] == "nontargeting"].copy()
+        label = dict(zip(fold["replicate"], fold["group"], strict=False))
+        own = manual.obs["Metadata_sgRNA"].map(label)
+        manual.obs["Metadata_Gene"] = own.fillna("nontargeting").to_numpy()
+        manual.obs["Metadata_Control_Type"] = np.where(own.notna(), "treatment", "negcon")
+        mt.tl.bootstrap_features(manual)
+        expected = _table(manual)
+        got = table[table["group"].isin(expected.index)].pivot(index="group", columns="feature", values="pvalue")
+        pd.testing.assert_frame_equal(got, expected.loc[got.index, got.columns], rtol=1e-12)
+    np.testing.assert_allclose(table["qvalue"], stats.false_discovery_control(table["pvalue"]), rtol=1e-12)
+
+
+def test_calibration_needs_a_pseudogene_in_every_fold():
+    rng = np.random.default_rng(0)
+    groups = [("nontargeting", f"nt{i}", 30, 0.0, "a") for i in range(5)]
+    groups += [("g", f"g{i}", 30, 0.0, "a") for i in range(4)]
+    with pytest.raises(ValueError, match="pseudo-gene"):
+        mt.tl.bootstrap_calibration(_cells(groups, rng))
+
+
+def test_calibration_keeps_control_guides_apart_that_share_a_label_across_control_genes():
+    rng = np.random.default_rng(0)
+    groups = [(f"nt{i // 2}", f"sg{i % 2}", 40, 0.0, "a") for i in range(16)]  # eight control genes, labels sg0, sg1
+    groups += [("g", f"g{i}", 40, 0.0, "a") for i in range(4)]
+    adata = _cells(groups, rng)
+    adata.obs["Metadata_Control_Type"] = np.where(adata.obs["Metadata_Gene"] == "g", "treatment", "negcon")
+    mt.tl.bootstrap_calibration(adata)
+    guides = adata.uns["mantispy"]["bootstrap_calibration_guides"]
+    assert guides.groupby("group")["replicate"].nunique().eq(4).all() and guides["group"].nunique() == 4
