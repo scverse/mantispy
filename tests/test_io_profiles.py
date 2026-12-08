@@ -325,7 +325,10 @@ def test_platemap_wells_that_match_nothing_are_reported(tmp_path, capsys):
     adata = mt.io.read_profiles(path, channels=["DNA"], platemap=platemap)
 
     assert int(adata.obs["Metadata_Perturbation"].isna().sum()) == 3
-    assert "3 of 4" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "3 of 4" in err
+    # Which keys failed to match, from both sides, so a spelling mismatch shows at once.
+    assert "unmatched in obs: ['A02', 'A03', 'A04'], in the platemap: []" in " ".join(err.split())
 
 
 def test_platemap_plates_match_whatever_their_case(tmp_path):

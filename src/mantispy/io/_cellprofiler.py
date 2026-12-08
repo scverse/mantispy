@@ -37,7 +37,7 @@ from mantispy._core.plate import normalize_wells
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import make_image_id
 from mantispy.io._cp_export import SQLITE_SUFFIXES, RawExport, export_prefix, extract_csv, extract_sqlite
-from mantispy.io._profiles import _index, from_dataframe
+from mantispy.io._profiles import Unmatched, _index, from_dataframe
 
 #: The columns that say where each image was loaded from; they belong to the image table, not to the objects.
 FILE_PREFIXES = ("FileName_", "PathName_", "URL_")
@@ -556,7 +556,7 @@ def _profile(
     score: str | None = None,
     omissions: Omissions | None = None,
     exclude: ChannelFilter | None = None,
-    unmatched: list[int] | None = None,
+    unmatched: Unmatched | None = None,
 ) -> AnnData:
     """One export's tables as one profile: the image-only table without bookkeeping, or every root with its objects joined and rolled up."""
     if list(tables) == ["Image"]:

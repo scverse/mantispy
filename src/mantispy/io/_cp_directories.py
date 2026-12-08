@@ -20,6 +20,7 @@ from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.provenance import record_params
 from mantispy.io._cellprofiler import _kind, _profile, _read_tables
+from mantispy.io._profiles import Unmatched
 
 
 def _rolled_objects(var: pd.DataFrame) -> set[str]:
@@ -142,7 +143,7 @@ def read_directories(
     # What every export leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
     # Rows the platemap does not name, counted over the read and logged once.
-    unmatched: list[int] = [0, 0]
+    unmatched = Unmatched()
     files: list[Path] = []
     with (
         tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.")
@@ -177,10 +178,7 @@ def read_directories(
                 parts.append(part)
                 sources.append(label)
         omissions.log()
-        if unmatched[0]:
-            log.warning(
-                "%d of %d rows have no row in the platemap, so they lack its columns", unmatched[0], unmatched[1]
-            )
+        unmatched.log()
         if not parts and not image_only:
             raise ValueError(
                 f"there is no {root!r} table in any of the {len(kinds)} exports; pass root= one of {sorted(candidates)}"

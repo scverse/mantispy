@@ -876,6 +876,14 @@ def test_several_exports_warn_once_for_the_read_and_name_the_possible_roots(tmp_
         mt.io.read_cellprofiler(sites, root="Nope")
 
 
+def test_a_list_of_image_only_exports_read_with_root_raises():
+    assert mt.io.read_cellprofiler([EXPORTS / "qc"]).n_obs == 3
+    with pytest.raises(
+        ValueError, match="no 'Cells' table in any of the 1 exports, of which 1 hold image measurements"
+    ):
+        mt.io.read_cellprofiler([EXPORTS / "qc"], root="Cells")
+
+
 def test_several_exports_stream_through_a_file_and_read_back_lazily(tmp_path):
     sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2, children=False)]
     eager = mt.io.read_cellprofiler(sites, func=("count", "mean"))
