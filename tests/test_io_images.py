@@ -254,6 +254,77 @@ def test_each_reader_points_at_the_other_layout(gallery: Path, export: Path, tmp
         mt.io.read_cellprofiler_gallery(blank, batch=BATCH, plate=PLATE)
 
 
+def test_read_cellprofiler_reads_a_gallery_plate_from_its_csv_exports_without_images(unlocated_gallery: Path) -> None:
+    """Every cell of every analysed site, as the CSVs hold them; reading through the masks loaded each image and dropped cells."""
+    shutil.rmtree(unlocated_gallery / "images")
+    # Only the CSV exports were downloaded, which the plate was looked up from the load_data_csv tree without.
+    shutil.rmtree(unlocated_gallery / "workspace/load_data_csv")
+    sites = sorted((unlocated_gallery / "workspace/analysis" / BATCH / PLATE / "analysis").iterdir())
+    cells = pd.concat([pd.read_csv(site / "Cells.csv") for site in sites], ignore_index=True)
+
+    adata = mt.io.read_cellprofiler(unlocated_gallery)
+    assert adata.n_obs == len(cells)
+    np.testing.assert_array_equal(
+        np.asarray(adata[:, "Cells_AreaShape_Area"].X).ravel(), cells["AreaShape_Area"].to_numpy()
+    )
+    assert set(adata.obs["Metadata_Site"]) == {1, 2}
+    assert adata.obs_names[0].startswith(f"{sites[0].name}:")
+    mt.io.validate(adata, raise_on_error=True)
+    assert mt.io.read_cellprofiler(unlocated_gallery, func="count").n_obs == len(cells)
+    # A source staged without the Image tables cannot take the CSV route, and the error says what can read it.
+    for site in sites:
+        (site / "Image.csv").unlink()
+    with pytest.raises(FileNotFoundError, match="hold no Image.csv.*read_cellprofiler_gallery"):
+        mt.io.read_cellprofiler(unlocated_gallery)
+
+
+def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, make_export) -> None:
+    """read_cellprofiler returns the cell table read_cellprofiler_spatialdata reads, as one AnnData, from a plate folder or its root."""
+    cases = {
+        export: mt.io.read_cellprofiler_spatialdata(export),
+        export.parent: mt.io.read_cellprofiler_spatialdata(export),
+    }
+    for path, sdata in cases.items():
+        adata = mt.io.read_cellprofiler(path)
+        expected = sdata.tables["cells"]
+        assert isinstance(adata, ad.AnnData)
+        assert list(adata.obs_names) == list(expected.obs_names)
+        assert list(adata.var_names) == list(expected.var_names)
+        np.testing.assert_array_equal(np.asarray(adata.X), np.asarray(expected.X))
+        assert "spatialdata_attrs" not in adata.uns
+        assert adata.uns["mantispy"]["params"]["read_cellprofiler"]["path"] == str(path)
+        mt.io.validate(adata, raise_on_error=True)
+
+    with pytest.raises(ValueError, match="func= needs one table per object"):
+        mt.io.read_cellprofiler(export, func="mean")
+    with pytest.raises(ValueError, match="holds one table, of Cells"):
+        mt.io.read_cellprofiler(export, root="Nuclei")
+    with pytest.raises(ValueError, match="reads on its own"):
+        mt.io.read_cellprofiler([export, Path(__file__).parent / "data" / "cellprofiler" / "beginner"])
+    make_export(plate="BR00000002")
+    with pytest.raises(ValueError, match="pass one plate folder"):
+        mt.io.read_cellprofiler(export.parent)
+
+
+def test_the_export_route_parses_its_names_and_honours_the_read_options(export):
+    """The export's names were never parsed, so no feature had a channel to exclude, and sentinels and strict did nothing."""
+    everything = mt.io.read_cellprofiler(export)
+    assert everything.var.loc["Cells__Intensity_MeanIntensity_DNA", "channel"] == "DNA"
+    adata = mt.io.read_cellprofiler(export, exclude_channels="DNA")
+    assert list(adata.var_names) == [name for name in everything.var_names if not name.endswith("_DNA")]
+    with pytest.raises(ValueError, match="Nope"):
+        mt.io.read_cellprofiler(export, exclude_channels="Nope")
+    sentinel = np.asarray(everything.X)[0, 0]
+    assert np.isnan(np.asarray(mt.io.read_cellprofiler(export, sentinels=sentinel).X)[0, 0])
+    with pytest.raises(ValueError, match=r"\['strict'\] do not apply"):
+        mt.io.read_cellprofiler(export, strict=True)
+
+
+def test_read_cellprofiler_of_a_gallery_of_several_plates_names_them(gallery: Path) -> None:
+    with pytest.raises(ValueError, match=r"analysis of 2 plates.*site directories of one.*as a list"):
+        mt.io.read_cellprofiler(gallery)
+
+
 def test_image_root_finds_the_arrays_of_a_moved_export(export: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
     """The table stays behind while its arrays move, so the manifest's relative paths resolve under image_root."""
     expected = mt.io.read_cellprofiler_spatialdata(export, lazy=False)
@@ -303,7 +374,11 @@ class Block(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, Block())
 import mantispy as mt
 
-readers = {{mt.io.read_cellprofiler_spatialdata: {{}}, mt.io.read_cellprofiler_gallery: {{"batch": "b", "plate": "p"}}}}
+readers = {{
+    mt.io.read_cellprofiler: {{}},
+    mt.io.read_cellprofiler_spatialdata: {{}},
+    mt.io.read_cellprofiler_gallery: {{"batch": "b", "plate": "p"}},
+}}
 for reader, kwargs in readers.items():
     try:
         reader({str(export)!r}, **kwargs)

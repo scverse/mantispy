@@ -141,6 +141,14 @@ def _feature_matrix(features: pd.DataFrame, *, missing_possible: bool = False) -
     return matrix if matrix.flags.writeable else matrix.copy()
 
 
+def replace_sentinels(X: np.ndarray, sentinels: float | Collection[float] | None) -> np.ndarray:
+    """`X` with the values of `sentinels` replaced with NaN, as a new array."""
+    if sentinels is None:
+        return X
+    values = list(sentinels) if isinstance(sentinels, Collection) else [sentinels]
+    return np.where(np.isin(X, np.asarray(values, dtype=X.dtype)), X.dtype.type(np.nan), X)
+
+
 def from_dataframe(
     df: pd.DataFrame,
     metadata_prefixes: Sequence[str] = METADATA_PREFIXES,
@@ -298,11 +306,7 @@ def from_dataframe(
             var[column] = var[column].astype("category")
         feature_names = var.index.tolist()
 
-    X = _feature_matrix(df[feature_names], missing_possible=sentinels is not None)
-    if sentinels is not None:
-        # to_numpy can hand back a read-only view of a single-dtype block.
-        values = [sentinels] if isinstance(sentinels, int | float) else list(sentinels)
-        X = np.where(np.isin(X, np.asarray(values, dtype=X.dtype)), X.dtype.type(np.nan), X)
+    X = replace_sentinels(_feature_matrix(df[feature_names], missing_possible=sentinels is not None), sentinels)
 
     obs = df[meta_columns].rename(columns=lambda c: _strip_prefix(c, prefixes)).reset_index(drop=True)
     if obs.columns.has_duplicates:
