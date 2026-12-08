@@ -265,7 +265,8 @@ def _finish(
     # FilterObjects links the objects it relabels to nothing; their numbers are those of the objects it kept.
     for name, kept in (relabelled(raw.pipeline) if raw.pipeline else {}).items():
         if name in tables and kept in tables and f"Parent_{kept}" not in tables[name]:
-            tables[name] = tables[name].assign(**{f"Parent_{kept}": tables[name]["ObjectNumber"]})
+            # concat, as inserting into a wide table trips pandas' fragmentation warning.
+            tables[name] = pd.concat([tables[name], tables[name]["ObjectNumber"].rename(f"Parent_{kept}")], axis=1)
     unexported: dict[str, list[str]] = {}
     for name, frame in tables.items():
         if dangling := [
