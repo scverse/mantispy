@@ -315,6 +315,8 @@ def write_cellprofiler_dir(
         cells["Parent_Nuclei"] = object_no
     if not one_to_one:
         nuclei = pd.concat([nuclei, nuclei.iloc[[0]]], ignore_index=True)
+        if link_on == "child":
+            cells.loc[0, "Children_Nuclei_Count"] = 2
 
     for name, frame in (("Image", image), ("Cells", cells), ("Nuclei", nuclei)):
         frame.to_csv(directory / f"{prefix}{name}.csv", index=False)

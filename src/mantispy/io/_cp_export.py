@@ -12,9 +12,9 @@ import itertools
 import math
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -59,12 +59,14 @@ class RawExport:
         objects: One table per object, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
         pipeline: The pipeline text the export stores, or ``None``.
         renamed_image_number: Whether an imported ``Metadata_ImageNumber`` was renamed.
+        headers: Every column name of the image table (under ``"Image"``) and of each object table, when the tables hold only the key columns.
     """
 
     image: pd.DataFrame
     objects: dict[str, pd.DataFrame]
     pipeline: str | None
     renamed_image_number: bool
+    headers: dict[str, list[str]] = field(default_factory=dict)
 
 
 def export_prefix(path: Path) -> str | None:
@@ -90,8 +92,13 @@ def _imported_image_number(frame: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
     return frame, False
 
 
-def _read_table(path: Path) -> pd.DataFrame:
-    """One table of an export, with a repeated header kept once.
+def _header(path: Path) -> list[str]:
+    with path.open(newline="", encoding=_ENCODING) as handle:
+        return next(csv.reader(handle, delimiter=_DELIMITERS[path.suffix]), [])
+
+
+def _read_table(path: Path, keep: Callable[[str], bool] | None = None) -> pd.DataFrame:
+    """One table of an export, with a repeated header kept once, or only the columns `keep` accepts.
 
     Asked to add image metadata, ExportToSpreadsheet copies it into each object table and writes a ``Metadata_`` column twice when the table already carried it.
     pandas would read the second copy as ``Metadata_Well.1``, so the copies are compared and one is kept.
@@ -100,8 +107,10 @@ def _read_table(path: Path) -> pd.DataFrame:
         ValueError: Two columns of the same name hold different values.
     """
     delimiter = _DELIMITERS[path.suffix]
-    with path.open(newline="", encoding=_ENCODING) as handle:
-        header = next(csv.reader(handle, delimiter=delimiter), [])
+    header = _header(path)
+    if keep is not None:
+        columns = list(dict.fromkeys(c for c in header if keep(c)))
+        return pd.read_csv(path, sep=delimiter, encoding=_ENCODING, usecols=columns)
     frame = pd.read_csv(path, sep=delimiter, encoding=_ENCODING)
     if len(header) == frame.shape[1]:
         frame.columns = pd.Index(header)
@@ -117,31 +126,36 @@ def _object_names(image: pd.DataFrame) -> list[str]:
     return [column.removeprefix("Count_") for column in image.columns if column.startswith("Count_")]
 
 
-def _split_combined(path: Path, delimiter: str) -> dict[str, pd.DataFrame]:
-    """The object tables of a file ExportToSpreadsheet wrote with every object in one table.
+def _split_combined(
+    path: Path, delimiter: str, keep: Callable[[str], bool] | None = None
+) -> tuple[dict[str, pd.DataFrame], dict[str, list[str]]]:
+    """The object tables of a file ExportToSpreadsheet wrote with every object in one table, and every column name of each.
 
     The first header row names the object of each column and the second the column; the rows line up the objects by their object number.
+    With `keep`, only the columns it accepts are read.
     """
     with path.open(newline="", encoding=_ENCODING) as handle:
         reader = csv.reader(handle, delimiter=delimiter)
         groups, names = next(reader), next(reader)
+    headers = {obj: [n for g, n in zip(groups, names, strict=True) if g == obj] for obj in dict.fromkeys(groups)}
+    read = [i for i, name in enumerate(names) if keep is None or keep(name) or groups[i] == "Image"]
     try:
-        body = pd.read_csv(path, sep=delimiter, header=None, skiprows=2, encoding=_ENCODING)
+        body = pd.read_csv(path, sep=delimiter, header=None, skiprows=2, encoding=_ENCODING, usecols=read)
     except pd.errors.EmptyDataError:
-        body = pd.DataFrame(columns=range(len(names)))
+        body = pd.DataFrame(columns=read)
     image_number = body[groups.index("Image")]
     tables = {}
     for obj in dict.fromkeys(groups):
         if obj == "Image":
             continue
-        positions = [i for i, group in enumerate(groups) if group == obj]
+        positions = [i for i, group in enumerate(groups) if group == obj and i in body.columns]
         frame = body[positions].set_axis([names[i] for i in positions], axis=1)
         frame = frame.loc[frame["Number_Object_Number"].notna()]
         frame = pd.concat([image_number.loc[frame.index].rename("ImageNumber"), frame], axis=1)
         if "ObjectNumber" not in frame:
             frame = _with_object_number(frame)
         tables[obj] = _integers(frame.reset_index(drop=True))
-    return tables
+    return tables, headers
 
 
 def _with_object_number(frame: pd.DataFrame) -> pd.DataFrame:
@@ -167,12 +181,15 @@ def _pipeline_from_csv(directory: Path, prefix: str, suffix: str) -> str | None:
     return str(text) if isinstance(text, str) else None
 
 
-def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) -> RawExport:
+def extract_csv(
+    directory: Path, files: Mapping[str, str | Path] | None = None, keep: Callable[[str], bool] | None = None
+) -> RawExport:
     """The tables of a directory an ExportToSpreadsheet run wrote.
 
     Args:
         directory: The directory.
         files: Object tables under custom file names, by object name, relative to `directory`.
+        keep: Read only the columns it accepts, and every column name into ``headers``.
 
     Raises:
         FileNotFoundError: `directory` holds no ``Image.csv`` or ``Image.txt``, or a file of `files` does not exist.
@@ -182,7 +199,9 @@ def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) 
     if prefix is None:
         raise FileNotFoundError(f"{directory} holds no ExportToSpreadsheet Image.csv or Image.txt")
     suffix = ".csv" if (directory / f"{prefix}Image.csv").is_file() else ".txt"
-    image, renamed = _imported_image_number(_read_table(directory / f"{prefix}Image{suffix}"))
+    image_path = directory / f"{prefix}Image{suffix}"
+    image, renamed = _imported_image_number(_read_table(image_path, keep))
+    headers = {"Image": _header(image_path)} if keep is not None else {}
     names = _object_names(image)
     paths = {name: directory / f"{prefix}{name}{suffix}" for name in names}
     given = {name: directory / path for name, path in (files or {}).items()}
@@ -195,14 +214,18 @@ def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) 
         with path.open(newline="", encoding=_ENCODING) as handle:
             first = next(csv.reader(handle, delimiter=_DELIMITERS[path.suffix]), [""])[0]
         if first == "Image":
-            objects |= _split_combined(path, _DELIMITERS[path.suffix])
+            split, split_headers = _split_combined(path, _DELIMITERS[path.suffix], keep)
+            objects |= split
+            headers |= {name: names for name, names in split_headers.items() if keep is not None and name in split}
     for name, path in paths.items():
         if name not in objects and path.is_file():
-            objects[name] = _read_table(path)
+            objects[name] = _read_table(path, keep)
+            if keep is not None:
+                headers[name] = _header(path)
     for name in list(objects):
         objects[name], hit = _imported_image_number(objects[name])
         renamed |= hit
-    return RawExport(image, objects, _pipeline_from_csv(directory, prefix, suffix), renamed)
+    return RawExport(image, objects, _pipeline_from_csv(directory, prefix, suffix), renamed, headers)
 
 
 # --- ExportToDatabase -------------------------------------------------------
@@ -332,9 +355,15 @@ def _text(value: object) -> str | None:
     return None if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
 
 
-def _read_sql(connection: sqlite3.Connection, table: str) -> pd.DataFrame:
+def _read_sql(
+    connection: sqlite3.Connection, table: str, keep: Callable[[str], bool] | None = None
+) -> tuple[pd.DataFrame, list[str]]:
+    """A table of the database, or only the columns `keep` accepts, and every column name of it."""
     declared = {row[1]: str(row[2]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
-    return _typed(pd.read_sql_query(f'SELECT * FROM "{table}"', connection), declared)
+    columns = [c for c in declared if keep is None or keep(c)]
+    selected = ", ".join(f'"{c}"' for c in columns) if keep is not None else "*"
+    frame = pd.read_sql_query(f'SELECT {selected} FROM "{table}"', connection)
+    return _typed(frame, {c: declared[c] for c in frame.columns}), list(declared)
 
 
 def _strip(frame: pd.DataFrame, name: str) -> pd.DataFrame:
@@ -342,11 +371,12 @@ def _strip(frame: pd.DataFrame, name: str) -> pd.DataFrame:
     return frame.rename(columns=lambda column: column.removeprefix(f"{name}_"))
 
 
-def extract_sqlite(path: Path) -> RawExport:
+def extract_sqlite(path: Path, keep: Callable[[str], bool] | None = None) -> RawExport:
     """The tables of an SQLite database an ExportToDatabase run wrote.
 
     The run may have written one table per object, one ``Per_Object`` table holding every object aligned by object number, or both with ``Per_Object`` as a view.
     The view inner-joins the objects on their number and loses the objects other objects have no partner for, so it is not read.
+    With `keep`, only the columns whose name, without the object's, it accepts are read, and every column name into ``headers``.
 
     Raises:
         FileNotFoundError: The database holds no ``Per_Image`` table.
@@ -369,15 +399,16 @@ def extract_sqlite(path: Path) -> RawExport:
         if pipeline and (match := re.search(r"Maximum # of characters in a column name:(\d+)", pipeline)):
             limit = int(match.group(1))
 
-        frames = {"Image": _read_sql(connection, f"{prefix}Per_Image")}
+        declared: dict[str, list[str]] = {}
+        frames = {"Image": _read_sql(connection, f"{prefix}Per_Image", _bare(keep, ["Image"]))[0]}
         names = _object_names(_strip(frames["Image"], "Image"))
         single = kinds.get(f"{prefix}Per_Object") == "table"
         if single:
-            frames["Object"] = _read_sql(connection, f"{prefix}Per_Object")
+            frames["Object"], declared["Object"] = _read_sql(connection, f"{prefix}Per_Object", _bare(keep, names))
         else:
             for name in names:
                 if kinds.get(f"{prefix}Per_{name}") == "table":
-                    frames[name] = _read_sql(connection, f"{prefix}Per_{name}")
+                    frames[name], declared[name] = _read_sql(connection, f"{prefix}Per_{name}", _bare(keep, [name]))
     finally:
         connection.close()
 
@@ -405,4 +436,18 @@ def extract_sqlite(path: Path) -> RawExport:
         frame = _with_object_number(_strip(frame, name))
         objects[name], hit = _imported_image_number(_integers(frame))
         renamed |= hit
-    return RawExport(image, objects, pipeline, renamed)
+    headers: dict[str, list[str]] = {}
+    if keep is not None:
+        combined = declared.pop("Object", [])
+        declared |= {
+            name: [c for c in combined if c.startswith(f"{name}_")] for name in objects if name not in declared
+        }
+        headers = {name: [c.removeprefix(f"{name}_") for c in columns] for name, columns in declared.items()}
+    return RawExport(image, objects, pipeline, renamed, headers)
+
+
+def _bare(keep: Callable[[str], bool] | None, names: list[str]) -> Callable[[str], bool] | None:
+    """`keep` applied to a column name without the object name ExportToDatabase puts before it."""
+    if keep is None:
+        return None
+    return lambda column: keep(column) or any(keep(column.removeprefix(f"{name}_")) for name in names)
