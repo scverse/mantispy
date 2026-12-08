@@ -519,8 +519,8 @@ def test_the_per_object_tables_keep_what_is_not_a_feature_in_obs():
     raw = pd.read_csv(EXPORTS / "beginner" / "MyExpt_Nucleoli.csv")
     distance = tables["Nucleoli"].obs["Nucleoli_Distance_Centroid_Nuclei"]
     np.testing.assert_allclose(distance.to_numpy(), raw["Distance_Centroid_Nuclei"].to_numpy())
-    profile = mt.io.read_cellprofiler(EXPORTS / "beginner").obs
-    assert not [c for c in profile if c.endswith(("_Count", "_Number_Object_Number", "_Center_Z")) or "_Mean_" in c]
+    profile = mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="mean").obs
+    assert not [c for c in profile if c.startswith(("Cells_", "Cytoplasm_", "Nuclei_", "Nucleoli_"))]
 
 
 def test_files_name_tables_inside_the_export(tmp_path, monkeypatch):

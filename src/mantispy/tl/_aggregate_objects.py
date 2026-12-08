@@ -26,25 +26,23 @@ _KERNELS = {"mean": MEAN, "median": MEDIAN, "std": STD}
 
 #: NamesAndTypes' record of where in a file each image sat, which the per-object tables keep and a profile does not.
 _FILE_BOOKKEEPING = ("Metadata_ChannelNumber", "Metadata_FileLocation", "Metadata_Frame", "Metadata_Series")
-#: CellProfiler's own counts, numbers and links of an object, its neighbours' numbers and its per-parent means of them, which the per-object tables keep and a profile does not.
+#: CellProfiler's columns of an object that place it or link it rather than measure it, which the per-object tables keep in ``obs`` and a profile does not: its locations, number, child counts, parent links and distances, its neighbours' numbers and its per-parent means of them.
 _OBJECT_BOOKKEEPING = re.compile(
-    r"_(Children_.+_Count|Location_Center_Z|Number_Object_Number|Parent_.+|Neighbors_\w*ObjectNumber\w*)$|_Mean_"
+    r"_(Location_.+|AreaShape_(Center|BoundingBox).+|Number_Object_Number|Children_.+_Count|Parent_.+|Distance_.+"
+    r"|Neighbors_\w*ObjectNumber\w*)$|_Mean_"
 )
 
 
-def profile_obs(obs: pd.DataFrame, root: str) -> pd.DataFrame:
-    """`obs` of a profile without CellProfiler's bookkeeping, and without the root's centroid twice.
+def profile_obs(obs: pd.DataFrame) -> pd.DataFrame:
+    """`obs` of a profile without CellProfiler's bookkeeping.
 
     The identity the schema asks for (image and object numbers, plate, well, site, centroid, the numbers of joined objects) stays.
     """
-    centroid = [f"{root}_{group}_Center_{axis}" for group in ("Location", "AreaShape") for axis in "XY"]
-    duplicates = set(centroid) if "Metadata_Center_X" in obs else set()
     return obs.drop(
         columns=[
             column
             for column in obs.columns
             if column in _FILE_BOOKKEEPING
-            or column in duplicates
             or (not column.startswith("Metadata_") and _OBJECT_BOOKKEEPING.search(column))
         ]
     )
@@ -441,7 +439,7 @@ def combine(
     if named:
         obs = pd.concat([obs, pd.DataFrame(named, index=obs.index)], axis=1)
     X = np.hstack(blocks)[:, keep]
-    result = ad.AnnData(X=X, obs=categorize_metadata(profile_obs(obs, root)), var=var)
+    result = ad.AnnData(X=X, obs=categorize_metadata(profile_obs(obs)), var=var)
     stamp(result, resolution="object")
     store = base.uns.get("mantispy", {})
     if "image_table" in store:
