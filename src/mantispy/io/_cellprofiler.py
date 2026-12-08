@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from mantispy._core._links import Findings, check_export, prepare
+from mantispy._core._links import Findings, check, prepare
 from mantispy._core._objects import (
     KEYS,
     ChannelFilter,
@@ -281,14 +281,13 @@ def _finish(
     measured, vocabulary = _measured(
         {name: list(frame.select_dtypes("number").columns) for name, frame in prefixed.items()}, image, channels
     )
-    report = check_export(
-        tables, image, raw.pipeline, measured=measured, relations=relations, relabels=relabels, root=root
+    report = check(
+        tables, image, measured=measured, pipeline=raw.pipeline, relations=relations, relabels=relabels, root=root
     )
-    gathered = Findings(root) if findings is None else findings
+    gathered = findings or Findings(root)
     gathered.add(report, run)
     if findings is None:
-        gathered.raise_errors()
-        gathered.log()
+        gathered.finish()
     assert report.graph is not None
     links = report.graph.links
     # A copy that only carries a link adds nothing a profile can use, so it is not returned.
@@ -745,8 +744,7 @@ def read_cellprofiler(
         path = Path(path)
         kind = _kind(path)
         tables = _read_tables(path, kind, root=name, findings=found, **read)
-        found.raise_errors()
-        found.log()
+        found.finish()
         image_only = list(tables) == ["Image"]
         if image_only and root is not None:
             raise ValueError(

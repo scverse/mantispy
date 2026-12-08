@@ -6,9 +6,10 @@ Every export carries the pipeline that wrote it (``Experiment.csv`` or ``Per_Exp
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import cache
 from typing import Any
 
 import anndata as ad
@@ -27,10 +28,14 @@ from mantispy._core.schema import stamp
 KEYS = ("ImageNumber", "ObjectNumber")
 
 
+def prefixed(columns: Iterable[str], obj: str) -> list[str]:
+    """An object's column names prefixed with its name, leaving the join keys and metadata alone."""
+    return [c if c in KEYS or c.startswith((f"{obj}_", "Metadata_")) else f"{obj}_{c}" for c in columns]
+
+
 def prefix_columns(frame: pd.DataFrame, obj: str) -> pd.DataFrame:
     """Prefix an object's columns with its name, leaving the join keys and metadata alone."""
-    keep = (f"{obj}_", "Metadata_")
-    return frame.rename(columns={c: c if c in KEYS or c.startswith(keep) else f"{obj}_{c}" for c in frame.columns})
+    return frame.set_axis(prefixed(frame.columns, obj), axis=1)
 
 
 #: What a link from a child table to a parent object means.
@@ -258,17 +263,6 @@ def recorded_links(
     return links
 
 
-def root_edges(
-    links: Mapping[str, Mapping[str, str]], present: Collection[str], skipped: Collection[str]
-) -> list[tuple[str, str, str]]:
-    """The links a profile follows from its root: between `present` tables, none of them a carrier in `skipped`."""
-    return [
-        (child, parent, kind)
-        for child, parent, kind in link_edges(links)
-        if child in present and parent in present and child not in skipped and parent not in skipped
-    ]
-
-
 class ChannelFilter:
     """The features to leave out by channel: names or globs, gathered over a read which of them matched."""
 
@@ -303,7 +297,7 @@ class ChannelFilter:
 class Omissions:
     """What a roll-up left out, gathered over its exports and logged once.
 
-    The problems of the links themselves are findings of :func:`mantispy._core._links.check_export`, not omissions.
+    The problems of the links themselves are findings of :func:`mantispy._core._links.check`, not omissions.
     """
 
     #: The root of the profile.
@@ -405,6 +399,14 @@ def obs_keys(tables: Mapping[str, AnnData]) -> dict[str, pd.DataFrame]:
     return keys
 
 
+def parent_rows(keys: Mapping[str, pd.DataFrame], child: str, parent: str) -> np.ndarray:
+    """The row of `parent` each row of `child` links to, or -1, `keys` holding the key columns of each table."""
+    frame, other = keys[child], keys[parent]
+    index = pd.MultiIndex.from_arrays([other["ImageNumber"].to_numpy(), other["ObjectNumber"].to_numpy()])
+    numbers = frame[f"Parent_{parent}"].fillna(0).to_numpy()
+    return index.get_indexer(pd.MultiIndex.from_arrays([frame["ImageNumber"].to_numpy(), numbers]))
+
+
 #: How an object reaches the root: ``("join", rows, one_to_one, compartment)`` or ``("aggregate", rows, False, False)``.
 State = tuple[str, np.ndarray, bool, bool]
 
@@ -424,28 +426,18 @@ def _pairs(state: State, n_rows: int) -> tuple[np.ndarray, np.ndarray]:
 def resolve(
     keys: Mapping[str, pd.DataFrame],
     root: str,
-    edges: Sequence[tuple[str, str, str]],
+    links: Mapping[str, Mapping[str, str]],
+    skipped: Collection[str] = (),
     conflicts: dict[str, np.ndarray] | None = None,
 ) -> dict[str, State]:
-    """How each object reaches `root` along the links, `keys` holding the key columns of each table.
+    """How each object reaches `root` along the links between the tables of `keys`, none of them a carrier in `skipped`.
 
     ``("join", rows, one_to_one, compartment)`` gives each root row its row of the object (or -1), with whether no root row shares that row and whether every link on the way is a compartment; ``("aggregate", rows, False, False)`` gives each row of the object its root row (or -1).
     The first path found decides. With `conflicts`, every other path is followed too, and the rows of each object two paths give different root rows are added to it.
     """
-    index = {
-        name: pd.MultiIndex.from_arrays([frame["ImageNumber"].to_numpy(), frame["ObjectNumber"].to_numpy()])
-        for name, frame in keys.items()
-    }
-    found: dict[tuple[str, str], np.ndarray] = {}
-
-    def parents(child: str, parent: str) -> np.ndarray:
-        if (child, parent) not in found:
-            frame = keys[child]
-            numbers = frame[f"Parent_{parent}"].fillna(0).to_numpy()
-            found[child, parent] = index[parent].get_indexer(
-                pd.MultiIndex.from_arrays([frame["ImageNumber"].to_numpy(), numbers])
-            )
-        return found[child, parent]
+    parents = cache(lambda child, parent: parent_rows(keys, child, parent))
+    present = keys.keys() - set(skipped)
+    edges = [(child, parent, kind) for child, parent, kind in link_edges(links) if {child, parent} <= present]
 
     def down(state: State, child: str, current: str, kind: str) -> State | None:
         how, rows, one_to_one, compartment = state
@@ -616,7 +608,7 @@ def combine(
         tables = {name: exclude.apply(table) for name, table in tables.items()}
     if root not in tables:
         raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables)}")
-    state = resolve(obs_keys(tables), root, root_edges(links, set(tables), skipped))
+    state = resolve(obs_keys(tables), root, links, skipped)
     joined = sorted(name for name, (how, *_) in state.items() if how == "join" and name != root)
     children = sorted(name for name, (how, *_) in state.items() if how == "aggregate")
     if children and func is None:
