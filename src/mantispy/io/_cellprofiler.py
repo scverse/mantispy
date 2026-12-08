@@ -12,18 +12,16 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
+from mantispy._core._links import Findings, check_export, prepare
 from mantispy._core._objects import (
     KEYS,
     ChannelFilter,
     Omissions,
     carriers,
-    classify,
     combine,
     prefix_columns,
     profile_obs,
-    relabelled,
     statistics,
-    unexplained_message,
 )
 from mantispy._core._reduce import get_matrix
 from mantispy._core.features import CHANNEL_BEARING_GROUPS, IDENTITY_GROUPS, parse_feature_names
@@ -229,6 +227,19 @@ def _prepare_image(raw: RawExport) -> tuple[pd.DataFrame, list[str]]:
     return image, empty
 
 
+def _measured(
+    prefixed: Mapping[str, Sequence[str]], image: pd.DataFrame, channels: Sequence[str] | None
+) -> tuple[dict[str, bool], list[str] | None]:
+    """Whether each table holds a measurement of its own, from its numeric columns prefixed with its name; and the channel vocabulary."""
+    columns = [c for names in prefixed.values() for c in names]
+    vocabulary = list(channels) if channels is not None else (infer_channels(image, columns) or None)
+    measured = {
+        name: bool(parse_feature_names(list(names), channels=vocabulary)["is_feature"].any())
+        for name, names in prefixed.items()
+    }
+    return measured, vocabulary
+
+
 def _finish(
     raw: RawExport,
     *,
@@ -236,15 +247,16 @@ def _finish(
     channels: Sequence[str] | None = None,
     sentinels: float | Collection[float] | None = None,
     root: str | None = None,
-    omissions: Omissions | None = None,
+    findings: Findings | None = None,
     run: str | None = None,
 ) -> dict[str, AnnData]:
     """Turn the tables of an export into one stamped AnnData per object.
 
-    A table with a link nothing classifies is left out and added to `omissions`, or logged here without it.
+    The links are checked first, and the findings added to `findings`; a table with a link nothing classifies is left out.
+    Without `findings`, an error raises here and the warnings are logged here.
 
     Raises:
-        ValueError: The export measured objects in 3D, a link of `root` itself cannot be classified, or a link points to an object number the parent table lacks.
+        ValueError: The export measured objects in 3D, or without `findings`, the links have an error.
     """
     log = get_logger()
     image, empty = _prepare_image(raw)
@@ -253,50 +265,32 @@ def _finish(
             raise ValueError(f"{name} was measured in 3D (Location_Center_Z is not 0); mantispy reads 2D exports only")
 
     # ExportToSpreadsheet can copy each image's file names and metadata into the object tables; the image table holds them.
-    tables = {
+    objects = {
         name: frame.drop(
             columns=[c for c in frame.columns if (c.startswith(FILE_PREFIXES) and c in image.columns) or c in empty]
         )
         for name, frame in raw.objects.items()
-        if len(frame)
     }
+    tables, relabels, unexported = prepare(objects, raw.pipeline)
     if empty_tables := sorted(set(raw.objects) - set(tables)):
         log.debug("left out %s, which hold no object", empty_tables)
-    # FilterObjects links the objects it relabels to nothing; their numbers are those of the objects it kept.
-    for name, kept in (relabelled(raw.pipeline) if raw.pipeline else {}).items():
-        if name in tables and kept in tables and f"Parent_{kept}" not in tables[name]:
-            # concat, as inserting into a wide table trips pandas' fragmentation warning.
-            tables[name] = pd.concat([tables[name], tables[name]["ObjectNumber"].rename(f"Parent_{kept}")], axis=1)
-    unexported: dict[str, list[str]] = {}
-    for name, frame in tables.items():
-        if dangling := [
-            c for c in frame.columns if c.startswith("Parent_") and c.removeprefix("Parent_") not in tables
-        ]:
-            unexported[name] = [c.removeprefix("Parent_") for c in dangling]
-            tables[name] = frame.drop(columns=dangling)
     if unexported:
         log.info("left out the links to objects that have no table: %s", unexported)
 
     prefixed = {name: prefix_columns(frame, name) for name, frame in tables.items()}
-    columns = [c for frame in prefixed.values() for c in frame.columns]
-    vocabulary = list(channels) if channels is not None else (infer_channels(image, columns) or None)
-    measured = {
-        name: bool(
-            parse_feature_names(list(frame.select_dtypes("number").columns), channels=vocabulary)["is_feature"].any()
-        )
-        for name, frame in prefixed.items()
-    }
-    links, unexplained = classify(tables, measured, raw.pipeline, image, relations)
-    if unexplained:
-        if any(child == root for child, _ in unexplained):
-            raise ValueError(unexplained_message(unexplained, raw.pipeline is not None))
-        report = Omissions(root) if omissions is None else omissions
-        report.unexplained |= unexplained
-        report.pipeline = raw.pipeline is not None
-        for child in {child for child, _ in unexplained}:
-            del prefixed[child], links[child]
-        if omissions is None:
-            report.log()
+    measured, vocabulary = _measured(
+        {name: list(frame.select_dtypes("number").columns) for name, frame in prefixed.items()}, image, channels
+    )
+    report = check_export(
+        tables, image, raw.pipeline, measured=measured, relations=relations, relabels=relabels, root=root
+    )
+    gathered = Findings(root) if findings is None else findings
+    gathered.add(report, run)
+    if findings is None:
+        gathered.raise_errors()
+        gathered.log()
+    assert report.graph is not None
+    links = report.graph.links
     # A copy that only carries a link adds nothing a profile can use, so it is not returned.
     hidden = set(carriers(links, measured))
 
@@ -306,7 +300,7 @@ def _finish(
     by_number = pd.Series(ids, index=metadata["ImageNumber"].to_numpy())
     result = {}
     for name, frame in prefixed.items():
-        if name in hidden:
+        if name in hidden or name not in links:
             continue
         adata = _table(
             frame, name, metadata, by_number, measured=measured[name], channels=vocabulary, sentinels=sentinels
@@ -411,6 +405,7 @@ def read_cellprofiler_csv(
     An object FilterObjects relabels has no ``Parent_`` column, so it is linked by number to the objects the filter kept, as their compartment.
     Without the pipeline, only RelateObjects' columns and the cell, cytoplasm and nucleus compartments with equal counts are read by name.
     A table with a link nothing explains is left out, with one warning naming the `relations` that reads it.
+    The links are checked first, as :func:`validate_links` checks them, and an error raises before any table is built.
     ``uns["mantispy"]["image_table"]``, one table the object tables share, holds each image's own numeric measurements, such as its quality, thresholds and object counts, and its file locations. Per-image statistics of object measurements are left out, as the object tables hold the objects themselves.
     A copy that only carries a link, such as the objects ResizeObjects writes or the children RelateObjects saves, is not returned; the link to it stays in ``obs`` and ``links`` of the tables that have one.
     An export of image measurements only, as a quality-control pipeline writes, or of images in which no object was found, gives one ``"Image"`` table of one row per image.
@@ -426,7 +421,7 @@ def read_cellprofiler_csv(
 
     Raises:
         FileNotFoundError: `path` holds no ``Image.csv`` or ``Image.txt``, or a file of `files` does not exist.
-        ValueError: A table repeats a column with different values, or the export was measured in 3D.
+        ValueError: A table repeats a column with different values, the export was measured in 3D, or the links have an error as :func:`validate_links` finds them.
 
     Examples:
         >>> import mantispy as mt
@@ -456,7 +451,7 @@ def read_cellprofiler_sqlite(
 
     Raises:
         FileNotFoundError: The database holds no ``Per_Image`` table.
-        ValueError: The export was measured in 3D.
+        ValueError: The export was measured in 3D, or the links have an error as :func:`validate_links` finds them.
     """
     return _read_tables(Path(path), "sqlite", relations=relations)
 
@@ -470,7 +465,7 @@ def _read_tables(
     channels: Sequence[str] | None = None,
     sentinels: float | Collection[float] | None = None,
     root: str | None = None,
-    omissions: Omissions | None = None,
+    findings: Findings | None = None,
     run: str | None = None,
 ) -> dict[str, AnnData]:
     _check_path(path)
@@ -480,7 +475,7 @@ def _read_tables(
     if not any(len(frame) for frame in raw.objects.values()):
         return {"Image": _image_only(raw, channels, sentinels, run)}
     return _finish(
-        raw, relations=relations, channels=channels, sentinels=sentinels, root=root, omissions=omissions, run=run
+        raw, relations=relations, channels=channels, sentinels=sentinels, root=root, findings=findings, run=run
     )
 
 
@@ -539,7 +534,6 @@ def _profile(
     *,
     root: str,
     func: Sequence[str] | None,
-    strict: bool,
     platemap: str | Path | pd.DataFrame | None,
     index_columns: Sequence[str] | None,
     score: str | None = None,
@@ -552,7 +546,7 @@ def _profile(
         adata = exclude.apply(tables["Image"])
         adata.obs = profile_obs(as_frame(adata.obs))
     else:
-        adata = combine(tables, root, func=func, strict=strict, omissions=omissions, score=score, exclude=exclude)
+        adata = combine(tables, root, func=func, omissions=omissions, score=score, exclude=exclude)
     return _index(adata, platemap=platemap, index_columns=index_columns, unmatched=unmatched)
 
 
@@ -682,7 +676,7 @@ def read_cellprofiler(
         sentinels: Values in the feature matrix that stand for missing, replaced with NaN before any statistic is taken.
         relations: What a link means, by child and then by parent, as for :func:`read_cellprofiler_csv`.
         files: Object tables under custom file names in each export, by object name, for a spreadsheet export.
-        strict: Raise when a compartment row has no root or a root has no compartment, instead of warning with the count.
+        strict: Raise instead of warning when rows link to no root or a root has no compartment, an object is not linked to `root`, the rows of an object differ from the image table's counts, or an export lacks a table another holds.
             A compartment row without a root is otherwise left out, and a root without a compartment gets NaN for its features.
         score: With `func`, a numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that made the unanimous call, as :func:`~mantispy.tl.aggregate_objects` does.
         skip_non_exports: Skip the paths of a list that are not CellProfiler exports, with one log line naming them, instead of raising.
@@ -697,7 +691,7 @@ def read_cellprofiler(
     Raises:
         FileNotFoundError: A path does not exist, is one table of an export, or is not a CellProfiler export and `skip_non_exports` is not set.
         ImportError: `out` needs dask, or an ``ExportForSpatialData`` export needs spatialdata, and it is not installed.
-        ValueError: An option does not apply to `path`, there is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, `func` names an unknown statistic, a pattern of `exclude_channels` matches no channel, or two exports hold the same image.
+        ValueError: An option does not apply to `path`, there is no table for `root`, the links have an error as :func:`validate_links` finds them (one error lists all of them), `func` names an unknown statistic, a pattern of `exclude_channels` matches no channel, or two exports hold the same image.
 
     Examples:
         >>> import mantispy as mt
@@ -727,12 +721,12 @@ def read_cellprofiler(
     profile: dict[str, Any] = {
         "root": name,
         "func": stats,
-        "strict": strict,
         "score": score,
         "exclude": exclude,
         "platemap": platemap,
         "index_columns": index_columns,
     }
+    found = Findings(name, strict=strict, rolled=stats is not None)
     if isinstance(path, str | Path) and Path(path).is_dir():
         layout = _detect_layout(Path(path))
         if layout == "gallery":
@@ -750,7 +744,9 @@ def read_cellprofiler(
     if isinstance(path, str | Path) and out is None:
         path = Path(path)
         kind = _kind(path)
-        tables = _read_tables(path, kind, root=name, **read)
+        tables = _read_tables(path, kind, root=name, findings=found, **read)
+        found.raise_errors()
+        found.log()
         image_only = list(tables) == ["Image"]
         if image_only and root is not None:
             raise ValueError(
@@ -769,6 +765,7 @@ def read_cellprofiler(
         read=read,
         profile=profile,
         params=params,
+        findings=found,
         skip_non_exports=skip_non_exports,
         out=out,
         images_only=root is None,

@@ -3,6 +3,7 @@
 from mantispy._core.schema import validate
 
 from ._cellprofiler import read_cellprofiler, read_cellprofiler_csv, read_cellprofiler_sqlite
+from ._cp_links import validate_links
 from ._export import read_cellprofiler_spatialdata
 from ._gallery import read_cellprofiler_gallery
 from ._jump import read_jump, unexpressed_genes
@@ -23,5 +24,6 @@ __all__ = [
     "stamp",
     "unexpressed_genes",
     "validate",
+    "validate_links",
     "write",
 ]

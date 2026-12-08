@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
+from mantispy._core._links import Findings
 from mantispy._core._objects import Omissions, candidate_roots, categorical_annotation, replaced_means
 from mantispy._core._reduce import get_matrix
 from mantispy._core.frames import as_frame
@@ -93,6 +94,7 @@ def read_directories(
     read: Mapping[str, Any],
     profile: Mapping[str, Any],
     params: Mapping[str, Any],
+    findings: Findings,
     skip_non_exports: bool,
     out: str | Path | None,
     images_only: bool = True,
@@ -100,6 +102,7 @@ def read_directories(
     """The profile of several exports, as :func:`~mantispy.io.read_cellprofiler` documents it.
 
     Each export is read and rolled up on its own, and either kept or, with `out`, written to a part file and dropped.
+    The links of every export are checked into `findings`, whose errors are raised together once all are read.
     Exports of image measurements only give one row per image when `images_only` allows it and no export has a root.
     The parts are then given the same features and ``obs`` columns and stacked once.
     """
@@ -140,7 +143,7 @@ def read_directories(
     without_root: list[str] = []
     sources: list[str] = []
     candidates: set[str] = set()
-    # What every export leaves out, logged once for the read rather than once per export.
+    # What every roll-up leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
     # Rows the platemap does not name, counted over the read and logged once.
     unmatched = Unmatched()
@@ -152,7 +155,10 @@ def read_directories(
     ) as scratch:
         for path, kind in kinds.items():
             label = labels[path]
-            tables = _read_tables(path, kind, run=label if several else None, root=root, omissions=omissions, **read)
+            tables = _read_tables(path, kind, run=label if several else None, root=root, findings=findings, **read)
+            # An export with an error is still read, so that one error lists the problems of every export.
+            if findings.failed:
+                continue
             image_table = next(iter(tables.values())).uns["mantispy"]["image_table"]
             for image_id in image_table.index:
                 if (other := seen.setdefault(image_id, path)) != path:
@@ -177,6 +183,9 @@ def read_directories(
                     part = AnnData(obs=as_frame(part.obs), var=as_frame(part.var), uns=part.uns)
                 parts.append(part)
                 sources.append(label)
+        findings.finish()
+        findings.raise_errors()
+        findings.log()
         omissions.log()
         unmatched.log()
         if not parts and not image_only:
@@ -213,15 +222,6 @@ def read_directories(
         var = var.loc[~var.index.duplicated()]
         rolled = _rolled_objects(var)
         absent = [_counted_without_table(part, rolled) for part in parts]
-        if any(absent):
-            gaps = "; ".join(
-                f"{name} in {[source for source, names in zip(sources, absent, strict=True) if name in names]}"
-                for name in sorted(set().union(*absent))
-            )
-            message = f"the image table counts objects whose table is not in the export: {gaps}"
-            if profile["strict"]:
-                raise ValueError(f"{message}; pass strict=False to give them NaN")
-            log.warning("%s; their roll-ups are NaN there", message)
         # An export without a child keeps CellProfiler's own means of it, which the roll-up replaces in the others.
         var = var.loc[~replaced_means(var, profile["func"] or ())]
         var = categorical_annotation(var.copy(), variables)
