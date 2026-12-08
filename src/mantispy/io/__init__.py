@@ -2,7 +2,7 @@
 
 from mantispy._core.schema import validate
 
-from ._export import read_cellprofiler_zarr
+from ._export import read_cellprofiler_spatialdata
 from ._gallery import read_cellprofiler_gallery
 from ._jump import read_jump, unexpressed_genes
 from ._profiles import METADATA_PREFIXES, from_dataframe, from_embedding, read, read_profiles, stamp, write
@@ -13,7 +13,7 @@ __all__ = [
     "from_embedding",
     "read",
     "read_cellprofiler_gallery",
-    "read_cellprofiler_zarr",
+    "read_cellprofiler_spatialdata",
     "read_jump",
     "read_profiles",
     "stamp",

@@ -25,7 +25,7 @@ INSTANCE_KEY = "Metadata_ObjectNumber"
 # CellProfiler narrows label arrays to the object count, so fields of one plate would otherwise disagree.
 LABEL_DTYPE = np.uint32
 
-Layout = Literal["gallery", "zarr"]
+Layout = Literal["gallery", "spatialdata"]
 
 
 def _require_images(reader: str) -> None:
@@ -44,12 +44,12 @@ def _detect_layout(path: Path) -> Layout | None:
     An export plate folder has its table in ``tables/`` and is looked for at `path` and one level below it.
 
     Returns:
-        ``"gallery"``, ``"zarr"``, or ``None`` when `path` holds neither.
+        ``"gallery"``, ``"spatialdata"``, or ``None`` when `path` holds neither.
     """
     if (path / "workspace").is_dir():
         return "gallery"
     if is_export_plate_dir(path) or export_plate_dirs(path):
-        return "zarr"
+        return "spatialdata"
     return None
 
 
@@ -198,7 +198,7 @@ def _read_array(path: Path, *, lazy: bool) -> npt.NDArray | da.Array:
     return da.from_array(dataset, chunks=dataset.hdf5_chunks or "auto", lock=True, name=f"mantispy-h5-{path}")
 
 
-def read_cellprofiler_zarr(
+def read_cellprofiler_spatialdata(
     path: Path | str, *, plate: str | None = None, lazy: bool = True, image_root: Path | str | None = None
 ) -> SpatialData:
     """Read one plate written by the ``ExportForSpatialData`` CellProfiler module into a :class:`~spatialdata.SpatialData` object.
@@ -231,9 +231,9 @@ def read_cellprofiler_zarr(
         Read a plate straight out of a pipeline run:
 
         >>> import mantispy as mt
-        >>> sdata = mt.io.read_cellprofiler_zarr("run_export", plate="Plate1")  # doctest: +SKIP
+        >>> sdata = mt.io.read_cellprofiler_spatialdata("run_export", plate="Plate1")  # doctest: +SKIP
     """
-    _require_images("read_cellprofiler_zarr")
+    _require_images("read_cellprofiler_spatialdata")
     from spatialdata import SpatialData
     from spatialdata.models import Image2DModel, Labels2DModel, TableModel
     from spatialdata.transformations import BaseTransformation, Identity
