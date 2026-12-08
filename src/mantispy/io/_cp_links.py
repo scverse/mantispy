@@ -57,21 +57,45 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
         header = _HEADER_RE.match(block)
         if header is None or header.group(3) != "True" or header.group(1) not in _MODULES:
             continue
+        pairs = [line.strip().partition(":")[::2] for line in block.splitlines()[1:]]
         settings: dict[str, str] = {}
-        for line in block.splitlines()[1:]:
-            key, _, value = line.strip().partition(":")
+        for key, value in pairs:
             settings.setdefault(key, value)
-        child_key, parent_keys, kind = _MODULES[header.group(1)]
+        module = header.group(1)
+        child_key, parent_keys, kind = _MODULES[module]
         child = settings.get(child_key)
         for parent in (settings.get(key) for key in parent_keys):
             if child and parent and parent != "None":
                 links[(child, parent)] = kind
         if (
-            header.group(1) == "RelateObjects"
+            module == "RelateObjects"
             and settings.get("Do you want to save the children with parents as a new object set?") == "Yes"
         ):
             links[(settings.get("Name the output object", ""), str(child))] = "carrier"
+        # Discarding the cells that touch the border also discards their nuclei, into a new object the cells then link to.
+        primary, new = settings.get("Select the input objects"), settings.get("Name the new primary objects")
+        if module == "IdentifySecondaryObjects" and settings.get("Discard the associated primary objects?") == "Yes":
+            if primary and new and child:
+                links[(new, primary)] = "subset"
+                links[(child, new)] = "compartment"
+        # FilterObjects relabels each additional object with the objects it keeps.
+        if module == "FilterObjects":
+            sources = [value for key, value in pairs if key == "Select additional object to relabel"]
+            targets = [value for key, value in pairs if key == "Name the relabeled objects"]
+            for source, target in zip(sources, targets, strict=False):
+                if source != "None":
+                    links[(target, source)] = "subset"
     return links
+
+
+def check_relations(relations: Mapping[str, Mapping[str, str]] | None) -> None:
+    """Refuse a kind in `relations` that is not one of :data:`LINK_KINDS`.
+
+    Raises:
+        ValueError: A kind is unknown.
+    """
+    if unknown := {kind for parents in (relations or {}).values() for kind in parents.values()} - set(LINK_KINDS):
+        raise ValueError(f"relations= kinds must be among {LINK_KINDS}, got {sorted(unknown)}")
 
 
 def classify(
@@ -96,10 +120,9 @@ def classify(
     Raises:
         ValueError: A link was made by SplitOrMergeObjects, or a kind in `relations` is unknown.
     """
+    check_relations(relations)
     from_pipeline = pipeline_links(pipeline) if pipeline else {}
     given = {(child, parent): kind for child, parents in (relations or {}).items() for parent, kind in parents.items()}
-    if unknown := {kind for kind in given.values() if kind not in LINK_KINDS}:
-        raise ValueError(f"relations= kinds must be among {LINK_KINDS}, got {sorted(unknown)}")
     links: dict[str, dict[str, str]] = {}
     unexplained: dict[tuple[str, str], str] = {}
     for child, frame in tables.items():
@@ -174,13 +197,11 @@ def carriers(links: Mapping[str, Mapping[str, str]], measured: Mapping[str, bool
 
 
 def link_edges(links: Mapping[str, Mapping[str, str]]) -> Sequence[tuple[str, str, str]]:
-    """The links as sorted ``(child, parent, kind)`` triples, carrier links left out."""
-    return sorted(
-        (child, parent, kind)
-        for child, parents in links.items()
-        for parent, kind in parents.items()
-        if kind != "carrier"
-    )
+    """The links as sorted ``(child, parent, kind)`` triples.
+
+    A carrier is a copy of its object, so where both ends are kept its link joins them one to one, as a subset does.
+    """
+    return sorted((child, parent, kind) for child, parents in links.items() for parent, kind in parents.items())
 
 
 @dataclass

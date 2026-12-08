@@ -413,6 +413,13 @@ def test_an_identity_column_left_empty_is_left_out(tmp_path):
     image = pd.read_csv(directory / "MyExpt_Image.csv").assign(Metadata_Well=np.nan)
     image.to_csv(directory / "MyExpt_Image.csv", index=False)
     assert "Metadata_Well" not in mt.io.read_cellprofiler(directory).obs
+    # A copy in an object table was kept, all missing.
+    directory = tmp_path / "translocation"
+    shutil.copytree(EXPORTS / "translocation", directory)
+    for name in ("Image", "Nuclei"):
+        path = directory / f"MyExpt_{name}.csv"
+        pd.read_csv(path).assign(Metadata_Well=np.nan).to_csv(path, index=False)
+    assert "Metadata_Well" not in mt.io.read_cellprofiler(directory, root="Nuclei").obs
 
 
 def test_a_repeated_header_with_different_values_is_refused(tmp_path):
@@ -483,13 +490,85 @@ def test_a_channel_measured_only_by_colocalization_is_read_whole():
     assert (var["feature"], var["channel"]) == ("K", "Cycle01_DAPI|ConA")
 
 
-def test_the_file_names_of_uncorrected_images_are_not_channels():
+def test_the_file_names_of_uncorrected_images_are_not_channels(tmp_path, make_cellprofiler_dir):
     """A pipeline loads OrigDNA and measures the corrected image as DNA; only the measured name is a channel."""
-    from mantispy.io._cellprofiler import infer_channels
+    directory = make_cellprofiler_dir(tmp_path / "corrected", channels=["DNA"])
+    image = pd.read_csv(directory / "Image.csv")
+    image = image.assign(FileName_OrigDNA="a.tif", FileName_IllumDNA="b.npy", FileName_CellOutlines="c.png")
+    image.to_csv(directory / "Image.csv", index=False)
+    channels = mt.io.read_cellprofiler(directory).var["channel"]
+    assert set(channels.dropna()) == {"DNA"}
 
-    image = pd.DataFrame(columns=["FileName_OrigDNA", "FileName_IllumDNA", "FileName_CellOutlines", "FileName_Area"])
-    features = ["Cells_Intensity_MeanIntensity_DNA", "Cells_Correlation_K_DNA_ER", "Cells_AreaShape_Area"]
-    assert infer_channels(image, features) == ["DNA"]
+
+def test_an_image_only_export_names_the_channels_its_features_carry():
+    """The quality features name the raw images (OrigER); the channels were read with Orig stripped, so no feature had one."""
+    image = mt.io.read_cellprofiler_csv(EXPORTS / "qc")["Image"]
+    assert image.var.loc["Image_ImageQuality_FocusScore_OrigER", "channel"] == "OrigER"
+    assert image.var["channel"].notna().any()
+    sentinel = image.X[0, 0]
+    assert np.isnan(mt.io.read_cellprofiler(EXPORTS / "qc", sentinels=sentinel).X[0, 0])
+
+
+def test_the_per_object_tables_keep_what_is_not_a_feature_in_obs():
+    """Child counts, object numbers and RelateObjects' distances were dropped, so a nucleolus' distance to its nucleus had to be read from the CSV."""
+    tables = mt.io.read_cellprofiler_csv(EXPORTS / "beginner")
+    nuclei = {"Nuclei_Children_Nucleoli_Count", "Nuclei_Number_Object_Number", "Nuclei_Location_Center_Z"}
+    assert nuclei <= set(tables["Nuclei"].obs)
+    raw = pd.read_csv(EXPORTS / "beginner" / "MyExpt_Nucleoli.csv")
+    distance = tables["Nucleoli"].obs["Nucleoli_Distance_Centroid_Nuclei"]
+    np.testing.assert_allclose(distance.to_numpy(), raw["Distance_Centroid_Nuclei"].to_numpy())
+    profile = mt.io.read_cellprofiler(EXPORTS / "beginner").obs
+    assert not [c for c in profile if c.endswith(("_Count", "_Number_Object_Number", "_Center_Z")) or "_Mean_" in c]
+
+
+def test_files_name_tables_inside_the_export(tmp_path, monkeypatch):
+    """files= was resolved against the working directory, and a file it did not find was skipped without a word."""
+    directory = tmp_path / "beginner"
+    shutil.copytree(EXPORTS / "beginner", directory)
+    (directory / "MyExpt_Nucleoli.csv").rename(directory / "spots.csv")
+    monkeypatch.chdir(tmp_path)
+    assert "Nucleoli" in mt.io.read_cellprofiler_csv(directory, files={"Nucleoli": "spots.csv"})
+    with pytest.raises(FileNotFoundError, match="spot.csv"):
+        mt.io.read_cellprofiler_csv(directory, files={"Nucleoli": "spot.csv"})
+    with pytest.raises(ValueError, match="SQLite database"):
+        mt.io.read_cellprofiler(SQLITE / "qc_db.db", files={"Nucleoli": "spots.csv"})
+
+
+def test_a_spreadsheet_saved_with_a_byte_order_mark_reads(tmp_path):
+    """Excel's CSV UTF-8 starts the file with a byte-order mark, which hid ImageNumber."""
+    directory = tmp_path / "bom"
+    shutil.copytree(EXPORTS / "translocation", directory)
+    for path in directory.glob("*.csv"):
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    expected = mt.io.read_cellprofiler(EXPORTS / "translocation", root="Nuclei")
+    np.testing.assert_array_equal(mt.io.read_cellprofiler(directory, root="Nuclei").X, expected.X)
+
+
+def test_an_sqlite_export_reads_null_and_comma_metadata_from_any_path(tmp_path):
+    """Text metadata was re-read as CSV, where a NULL shortened the column and '0,5' became 5; a '#' in the path cut the URI short."""
+    database = tmp_path / "run#1" / "translocation.db"
+    database.parent.mkdir()
+    shutil.copy(SQLITE / "translocation_db.db", database)
+    connection = sqlite3.connect(database)
+    with connection:
+        connection.execute("UPDATE Per_Image SET Image_Metadata_PosNegCtrls = NULL WHERE ImageNumber = 1")
+        connection.execute("UPDATE Per_Image SET Image_Metadata_Plate = '0,5'")
+    connection.close()
+    obs = mt.io.read_cellprofiler(database, root="Nuclei").obs.groupby("Metadata_ImageNumber").first()
+    assert pd.isna(obs.loc[1, "Metadata_PosNegCtrls"])
+    assert obs.loc[2, "Metadata_PosNegCtrls"] == 1
+    assert set(obs["Metadata_Plate"].astype(str)) == {"0,5"}
+    assert [path.name for path in tmp_path.iterdir()] == ["run#1"]
+
+
+def test_a_directory_is_read_by_its_one_exporttodatabase_database(tmp_path):
+    """A Thumbs.db beside the database made the directory no export, and two databases failed on a tuple unpack."""
+    shutil.copy(SQLITE / "qc_db.db", tmp_path / "qc.db")
+    (tmp_path / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
+    assert mt.io.read_cellprofiler(tmp_path).n_obs == 3
+    shutil.copy(SQLITE / "translocation_db.db", tmp_path / "other.db")
+    with pytest.raises(FileNotFoundError, match="2 ExportToDatabase databases"):
+        mt.io.read_cellprofiler_sqlite(tmp_path)
 
 
 # --- rolling children into their root ----------------------------------------
@@ -587,12 +666,93 @@ def test_children_linking_to_no_root_are_counted_in_one_warning(caplog):
     ]
 
 
-def test_aggregated_areas_are_not_scored_as_cell_areas_and_names_keep_the_statistic(beginner):
+def test_aggregated_areas_are_not_scored_as_cell_areas_and_names_keep_the_statistic(beginner, caplog):
     adata = mt.tl.aggregate_objects(beginner, root="Cells", func="mean")
-    from mantispy.pp._qc import _area_features
-
-    assert "Nucleoli_AreaShape_Area_mean" not in _area_features(adata)
+    with caplog.at_level(logging.INFO, logger="scverse.mantispy"):
+        mt.pp.calculate_qc_metrics(adata[:, ["Nucleoli_AreaShape_Area_mean"]].copy(), qc_metrics=["area_outlier"])
+    assert "no area feature" in caplog.text
     renamed = mt.pp.standardize_feature_names(
         adata[:, ["Cells_AreaShape_Area", "Nucleoli_AreaShape_Area_mean"]], copy=True
     )
     assert list(renamed.var_names) == ["Cells_AreaShape_Area", "Nucleoli_AreaShape_Area_mean"]
+    counted = mt.tl.aggregate_objects(beginner, root="Cells", func="count")
+    renamed = mt.pp.standardize_feature_names(counted[:, ["Nucleoli_count"]], copy=True)
+    assert list(renamed.var_names) == ["Nucleoli_Count_count"]
+
+
+def test_cellprofilers_own_means_are_left_out_only_where_mean_replaces_them():
+    """aggregate='count' or 'median' dropped Nuclei_Mean_Nucleoli_* and put nothing in their place."""
+
+    def means(adata):
+        return [name for name in adata.var_names if name.startswith("Nuclei_Mean_Nucleoli_")]
+
+    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="count"))
+    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="median"))
+    assert not means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate=("count", "mean")))
+
+
+def test_strict_counts_compartments_and_not_what_a_filter_left_out(caplog):
+    """Foci_NonCellEdge is a filtered subset of BarcodeFoci, whose other foci strict read as compartment orphans."""
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", root="Foci_NonCellEdge", strict=True)
+    assert adata.n_obs == 3
+    assert "BarcodeFoci" not in caplog.text
+
+
+def test_relations_name_known_kinds(beginner):
+    with pytest.raises(ValueError, match="relations= kinds must be among"):
+        mt.tl.aggregate_objects(beginner, relations={"Nucleoli": {"Nuclei": "aggregated"}})
+
+
+def test_a_compartment_shared_by_several_roots_raises(tmp_path, make_cellprofiler_dir):
+    """Three cells naming one nucleus all got its features, and the count named duplicate rows, not nuclei."""
+    directory = make_cellprofiler_dir(tmp_path / "shared", link_on="primary")
+    cells = pd.read_csv(directory / "Cells.csv")
+    cells.loc[:2, "Parent_Nuclei"] = 1
+    cells.to_csv(directory / "Cells.csv", index=False)
+    with pytest.raises(ValueError, match="but 1 Nuclei object"):
+        mt.io.read_cellprofiler(directory)
+
+
+def test_a_carrier_that_was_measured_rolls_up_with_its_object(tmp_path):
+    """A measured copy kept as a table lost its link to the object it copies, and with it every link to a root."""
+    directory = tmp_path / "beginner"
+    shutil.copytree(EXPORTS / "beginner", directory)
+    path = directory / "MyExpt_NucleoliChildObjects.csv"
+    pd.read_csv(path).assign(AreaShape_Area=1.0).to_csv(path, index=False)
+    adata = mt.io.read_cellprofiler(directory, aggregate="count")
+    np.testing.assert_array_equal(adata[:, "NucleoliChildObjects_count"].X, adata[:, "Nucleoli_count"].X)
+
+
+def test_the_objects_a_filter_or_a_border_discard_makes_are_linked(tmp_path):
+    """IdentifySecondaryObjects' new primary objects and FilterObjects' relabeled objects were links nothing explained."""
+    directory = tmp_path / "beginner"
+    shutil.copytree(EXPORTS / "beginner", directory)
+    experiment = directory / "MyExpt_Experiment.csv"
+    text = experiment.read_text().replace(
+        "Discard the associated primary objects?:No", "Discard the associated primary objects?:Yes"
+    )
+    module = (
+        "FilterObjects:[module_num:99|svn_version:'Unknown'|variable_revision_number:9|show_window:False|notes:[]|"
+        "batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the objects to filter:Nuclei\n    Name the output objects:BigNuclei\n"
+        "    Select additional object to relabel:Cells\n    Name the relabeled objects:BigCells\n\n"
+    )
+    experiment.write_text(text.replace("RelateObjects:[module_num:15", module + "RelateObjects:[module_num:15"))
+    nuclei = pd.read_csv(directory / "MyExpt_Nuclei.csv")
+    cells = pd.read_csv(directory / "MyExpt_Cells.csv")
+    locations = ["ImageNumber", "ObjectNumber", "Location_Center_X", "Location_Center_Y", "Number_Object_Number"]
+    for name, source, parent in (("FilteredNuclei", nuclei, "Nuclei"), ("BigNuclei", nuclei, "Nuclei")):
+        source[locations].assign(**{f"Parent_{parent}": source["ObjectNumber"]}).to_csv(
+            directory / f"MyExpt_{name}.csv", index=False
+        )
+    cells[locations].assign(Parent_Cells=cells["ObjectNumber"]).to_csv(directory / "MyExpt_BigCells.csv", index=False)
+    cells.assign(Parent_FilteredNuclei=cells["Parent_Nuclei"]).to_csv(directory / "MyExpt_Cells.csv", index=False)
+    image = pd.read_csv(directory / "MyExpt_Image.csv")
+    image.assign(
+        **{f"Count_{name}": image["Count_Nuclei"] for name in ("FilteredNuclei", "BigNuclei", "BigCells")}
+    ).to_csv(directory / "MyExpt_Image.csv", index=False)
+    tables = mt.io.read_cellprofiler_csv(directory)
+    assert tables["FilteredNuclei"].uns["mantispy"]["links"] == {"Nuclei": "subset"}
+    assert tables["Cells"].uns["mantispy"]["links"]["FilteredNuclei"] == "compartment"
+    assert tables["BigCells"].uns["mantispy"]["links"] == {"Cells": "subset"}
