@@ -62,7 +62,7 @@ def _conform(
 ) -> AnnData:
     """`adata` with the features of `var` and the ``obs`` columns of `dtypes`, in their order.
 
-    A roll-up count it lacks is 0, as is an integer ``obs`` column of a rolled-up object, such as the number of distinct barcodes; any other is missing.
+    A roll-up count it lacks is 0, as is an integer ``obs`` column of a rolled-up object; any other is missing.
     Everything of the objects in `absent` is missing, as their table was not exported.
     """
     columns = adata.var_names.get_indexer(var.index)

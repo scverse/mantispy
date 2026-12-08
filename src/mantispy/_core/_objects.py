@@ -534,47 +534,29 @@ def _identity_columns(obs: pd.DataFrame, name: str) -> list[str]:
     ]
 
 
-def _majority(
+def _unanimous(
     values: pd.Series, codes: np.ndarray, n_root: int, score: np.ndarray | None = None
-) -> dict[str, np.ndarray | pd.api.extensions.ExtensionArray]:
-    """Per root, the most common value of the children, its fraction, the number of distinct values and whether it ties.
+) -> dict[str, np.ndarray]:
+    """Per root, the value all its children with one agree on, as text, or missing where they disagree or none has one.
 
-    Missing values are not counted; a tie goes to the smallest value.
-    With `score`, also the mean score of the children that hold the winning value.
+    With `score`, also the mean score of the children that made the call.
     """
     present = values.notna().to_numpy()
     codes = codes[present]
     value_codes, uniques = pd.factorize(values[present], sort=True)
-    n_values = max(len(uniques), 1)
-    pairs, counts = np.unique(codes.astype(np.int64) * n_values + value_codes, return_counts=True)
-    roots, kinds = pairs // n_values, pairs % n_values
-    n_distinct = np.bincount(roots, minlength=n_root).astype(np.int64)
-    total = np.bincount(roots, weights=counts, minlength=n_root)
-    # Most children first and, among equal counts, the smallest value, so the first row of each root is its winner.
-    order = np.lexsort((kinds, -counts, roots))
-    first = order[np.r_[True, roots[order][1:] != roots[order][:-1]]] if len(order) else order
-    winner = np.full(n_root, -1)
-    winner[roots[first]] = kinds[first]
-    top = np.zeros(n_root)
-    top[roots[first]] = counts[first]
-    has = n_distinct > 0
-    tie = np.bincount(roots[counts == top[roots]], minlength=n_root) > 1
-    labels = np.asarray(uniques.astype(str), dtype=object)
-    majority = np.full(n_root, None, dtype=object)
-    majority[has] = labels[winner[has]]
-    ties = pd.array(tie, dtype="boolean")
-    ties[~has] = pd.NA
-    result: dict[str, np.ndarray | pd.api.extensions.ExtensionArray] = {
-        "majority": majority,
-        "fraction": np.divide(top, total, out=np.full(n_root, np.nan), where=has),
-        "n_distinct": n_distinct,
-        "tie": ties,
-    }
+    first = np.full(n_root, -1)
+    # Reversed, so the first child of each root writes last.
+    first[codes[::-1]] = value_codes[::-1]
+    disagree = np.bincount(codes, weights=value_codes != first[codes], minlength=n_root) > 0
+    called = (first >= 0) & ~disagree
+    call = np.full(n_root, None, dtype=object)
+    call[called] = np.asarray(uniques.astype(str), dtype=object)[first[called]]
+    result = {"call": call}
     if score is not None:
-        held = (value_codes == winner[codes]) & ~np.isnan(score[present])
+        held = called[codes] & ~np.isnan(score[present])
         sums = np.bincount(codes[held], weights=score[present][held], minlength=n_root)
         held_counts = np.bincount(codes[held], minlength=n_root)
-        result["majority_score"] = np.divide(sums, held_counts, out=np.full(n_root, np.nan), where=held_counts > 0)
+        result["call_score"] = np.divide(sums, held_counts, out=np.full(n_root, np.nan), where=held_counts > 0)
     return result
 
 
@@ -679,7 +661,7 @@ def combine(
         child_obs = as_frame(table.obs).loc[linked]
         scores = child_obs[score].to_numpy(dtype=np.float64) if score in child_obs else None
         for column in _identity_columns(child_obs, name):
-            for key, values in _majority(child_obs[column], codes, n_root, scores).items():
+            for key, values in _unanimous(child_obs[column], codes, n_root, scores).items():
                 named[f"{column}_{key}"] = values
         if "count" in stats:
             blocks.append(group_counts(codes, n_root).astype(np.float64)[:, None])

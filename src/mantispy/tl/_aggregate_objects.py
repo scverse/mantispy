@@ -28,22 +28,22 @@ def aggregate_objects(
     ``std`` is the sample standard deviation (``ddof=1``), NaN for a single child, and ``median`` averages the two middle values of an even count.
     Children that link to no root (a parent number of 0) are left out before the statistics, with one warning giving their number for every child.
 
-    A child's columns that name a value instead of measuring one, its text columns and the barcode calls (``Barcode_*``) of a pooled screen, are summarised in ``obs`` by their most common value per root.
-    Missing values are not counted, and a tie goes to the smallest value.
+    A child's columns that name a value instead of measuring one, its text columns and the barcode calls (``Barcode_*``) of a pooled screen, are summarised in ``obs`` by a unanimous call per root: the value every child with one agrees on, and missing where they disagree.
+    A single child is trivially unanimous, and a cell whose foci all carry the same misread is still called, so filter on the child count and the score.
 
     Args:
         objects: The per-object tables, keyed by object name.
         root: The object one row of the result is.
         func: The statistics to take, from ``"count"``, ``"mean"``, ``"median"`` and ``"std"``.
         relations: Link kinds that override the recorded ones, by child and then by parent, for example ``{"Nucleoli": {"Nuclei": "aggregate"}}``.
-        score: A numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that hold the most common value of each of that child's summarised columns.
+        score: A numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that made the call of each of that child's summarised columns.
 
     Returns:
         An object-resolution :class:`~anndata.AnnData` with the root's features, those of the joined objects, and per child the column ``<Child>_count`` and ``<Child>_<column>_<stat>`` for each of its features and statistics.
         ``var`` keeps the parsed annotation of the child's column and adds ``aggregation``, the statistic, and ``parent``, the root.
         With ``"mean"``, CellProfiler's own ``<Parent>_Mean_<Child>_`` columns are left out for each child rolled up here.
-        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out, and per summarised column ``<column>_majority`` (the most common value, as text), ``<column>_fraction`` (the share of the root's children that hold it), ``<column>_n_distinct`` (the number of distinct values, 0 without a child) and ``<column>_tie`` (whether another value is as common, missing without a child).
-        With `score`, ``<column>_majority_score`` holds its mean over the children that hold the most common value.
+        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out, and per summarised column ``<column>_call``, the unanimous value as text.
+        With `score`, ``<column>_call_score`` holds its mean over the children that made the call.
 
     Raises:
         KeyError: `score` is not a column of a child rolled into `root`.

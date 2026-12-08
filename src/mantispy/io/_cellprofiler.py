@@ -616,7 +616,7 @@ def read_cellprofiler(
         files: Object tables under custom file names, by object name, for a spreadsheet export.
         strict: Raise when a compartment row has no root or a root has no compartment, instead of warning with the count.
             A compartment row without a root is otherwise left out, and a root without a compartment gets NaN for its features.
-        score: With `aggregate`, a numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that hold the most common value, as :func:`~mantispy.tl.aggregate_objects` does.
+        score: With `func`, a numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that made the unanimous call, as :func:`~mantispy.tl.aggregate_objects` does.
         skip_non_exports: Skip the paths of a list that are not CellProfiler exports, with one log line naming them, instead of raising.
         out: An ``.h5ad`` or ``.zarr`` path to write the profile to, one export at a time, for a screen that does not fit in memory.
             The profile is then read back from it lazily, as :func:`~mantispy.io.read` with ``lazy=True`` reads it.

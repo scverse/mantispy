@@ -724,8 +724,8 @@ def periscope():
     return mt.io.read_cellprofiler_csv(EXPORTS / "periscope_site21")
 
 
-def test_barcode_calls_roll_up_to_their_most_common_value_per_cell(periscope):
-    """A cell's barcode is the call most of its foci carry, as PERISCOPE's per-cell calls take it."""
+def test_barcode_calls_roll_up_to_the_call_every_focus_agrees_on(periscope):
+    """A cell's barcode is the call all its foci carry; a majority vote called a cell whose foci disagree."""
     foci = pd.read_csv(EXPORTS / "periscope_site21" / "Foci.csv")
     linked = pd.read_csv(EXPORTS / "periscope_site21" / "BarcodeFoci.csv").merge(
         foci, left_on="Parent_Foci", right_on="ObjectNumber", suffixes=("", "_focus")
@@ -735,20 +735,17 @@ def test_barcode_calls_roll_up_to_their_most_common_value_per_cell(periscope):
 
     obs = adata.obs.set_index("Metadata_ObjectNumber")
     calls = linked.groupby("Parent_Cells")["Barcode_MatchedTo_GeneCode"]
-    expected = calls.agg(lambda values: values.value_counts().sort_index().idxmax())
+    expected = calls.agg(lambda values: values.iloc[0] if values.nunique() == 1 else None)
     column = "Foci_Barcode_MatchedTo_GeneCode"
-    assert obs.loc[expected.index, f"{column}_majority"].astype(str).to_dict() == expected.to_dict()
-    np.testing.assert_allclose(
-        obs.loc[expected.index, f"{column}_fraction"],
-        calls.agg(lambda values: values.value_counts().max() / len(values)),
-    )
-    assert obs.loc[expected.index, f"{column}_n_distinct"].to_list() == calls.nunique().to_list()
-    assert obs[f"{column}_majority_score"].dropna().between(0, 1).all()
-    assert obs["Foci_Barcode_MatchedTo_ID_majority"].dropna().str.isdigit().all()
+    assert obs.loc[expected.index, f"{column}_call"].to_dict() == expected.to_dict()
+    assert expected.isna().any() and expected.notna().any()
+    assert obs[f"{column}_call_score"].dropna().between(0, 1).all()
+    assert obs["Foci_Barcode_MatchedTo_ID_call"].dropna().str.isdigit().all()
+    assert not [c for c in obs.columns if c.endswith(("_majority", "_fraction", "_n_distinct", "_tie"))]
     assert not [name for name in adata.var_names if "_Barcode_" in name]
 
 
-def test_a_tie_goes_to_the_smallest_value(periscope):
+def test_foci_that_disagree_give_no_call(periscope):
     tables = dict(periscope)
     foci = tables["Foci"].copy()
     column = "Foci_Barcode_MatchedTo_GeneCode"
@@ -756,10 +753,8 @@ def test_a_tie_goes_to_the_smallest_value(periscope):
     foci.obs[column] = foci.obs[column].astype(str).where(~first, "ZZZ")
     tables["Foci"] = foci
     obs = mt.tl.aggregate_objects(tables, root="Cells", func="count").obs.set_index("Metadata_ObjectNumber")
-    # Cell 3 now holds one focus each of ZZZ, MYO1F and ATP2A1.
-    assert (obs.loc[3, f"{column}_majority"], obs.loc[3, f"{column}_tie"]) == ("ATP2A1", True)
-    assert obs.loc[3, f"{column}_fraction"] == pytest.approx(1 / 3)
-    assert not obs.loc[2, f"{column}_tie"]
+    # Cell 3 now holds one focus each of ZZZ, MYO1F and ATP2A1, which a majority vote called ATP2A1.
+    assert pd.isna(obs.loc[3, f"{column}_call"])
 
 
 def test_a_cell_without_foci_has_no_call_and_round_trips(periscope, tmp_path):
@@ -767,14 +762,9 @@ def test_a_cell_without_foci_has_no_call_and_round_trips(periscope, tmp_path):
     column = "Foci_Barcode_MatchedTo_Barcode"
     mt.io.write(adata, tmp_path / "cells.h5ad")
     obs = mt.io.read(tmp_path / "cells.h5ad").obs.set_index("Metadata_ObjectNumber")
-    assert pd.isna(obs.loc[1, f"{column}_majority"])
-    assert np.isnan(obs.loc[1, f"{column}_fraction"])
-    assert np.isnan(obs.loc[1, f"{column}_majority_score"])
-    assert obs.loc[1, f"{column}_n_distinct"] == 0
-    assert obs[f"{column}_n_distinct"].dtype == "int64"
-    assert obs[f"{column}_tie"].dtype == "boolean"
-    assert pd.isna(obs.loc[1, f"{column}_tie"])
-    assert obs[f"{column}_fraction"].dtype == "float64"
+    assert pd.isna(obs.loc[1, f"{column}_call"])
+    assert np.isnan(obs.loc[1, f"{column}_call_score"])
+    assert obs[f"{column}_call_score"].dtype == "float64"
 
 
 def test_the_reader_passes_score_to_the_roll_up(periscope):
@@ -782,7 +772,7 @@ def test_the_reader_passes_score_to_the_roll_up(periscope):
     score = "Foci_Barcode_MatchedTo_Score"
     adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count", score=score)
     expected = mt.tl.aggregate_objects(periscope, root="Cells", func="count", score=score)
-    column = "Foci_Barcode_MatchedTo_GeneCode_majority_score"
+    column = "Foci_Barcode_MatchedTo_GeneCode_call_score"
     np.testing.assert_array_equal(adata.obs[column].to_numpy(), expected.obs[column].to_numpy())
     assert adata.uns["mantispy"]["params"]["read_cellprofiler"]["score"] == score
     with pytest.raises(ValueError, match="pass func= as well"):
@@ -865,10 +855,10 @@ def test_barcode_calls_of_a_site_without_its_foci_table_are_missing(tmp_path, st
     out = {"out": tmp_path / "cells.h5ad"} if stream else {}
     adata = mt.io.read_cellprofiler(sites, func="count", **out)
 
-    column = "Foci_Barcode_MatchedTo_Barcode_n_distinct"
+    column = "Foci_Barcode_MatchedTo_Barcode_call"
     second = adata.obs_names.str.startswith("s22:")
     assert adata.obs.loc[second, column].isna().all()
-    assert adata.obs.loc[~second, column].notna().all()
+    assert adata.obs.loc[~second, column].notna().any()
     X = np.asarray(adata[:, "Foci_count"].X.compute() if stream else adata[:, "Foci_count"].X).ravel()
     assert np.isnan(X[second]).all() and not np.isnan(X[~second]).any()
 
@@ -1127,7 +1117,7 @@ def test_a_score_needs_its_column_in_one_export_only(tmp_path):
     sites = [_periscope_site(tmp_path, 21), _periscope_site(tmp_path, 22, empty=foci)]
     score = "Foci_Barcode_MatchedTo_Score"
     adata = mt.io.read_cellprofiler(sites, func="count", score=score)
-    column = adata.obs["Foci_Barcode_MatchedTo_GeneCode_majority_score"]
+    column = adata.obs["Foci_Barcode_MatchedTo_GeneCode_call_score"]
     second = adata.obs_names.str.startswith("s22:")
     assert column[second].isna().all() and column[~second].notna().any()
     assert (adata[second, "Foci_count"].X == 0).all()
