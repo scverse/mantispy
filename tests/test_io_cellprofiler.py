@@ -29,9 +29,12 @@ def _assert_same_tables(left: dict, right: dict) -> None:
         np.testing.assert_allclose(a.X, b.X, rtol=1e-12, err_msg=name)
         for column in ("Metadata_ImageID", "Metadata_ObjectNumber", "Metadata_Plate", "Metadata_Well", "Metadata_Site"):
             if column in a.obs:
-                assert a.obs[column].dtype == b.obs[column].dtype, (name, column)
                 assert list(a.obs[column]) == list(b.obs[column]), (name, column)
+        # The database held CellProfiler's integer columns, such as the bounding box, as floats.
+        assert a.obs.dtypes.astype(str).to_dict() == b.obs.dtypes.astype(str).to_dict(), name
         assert a.uns["mantispy"]["links"] == b.uns["mantispy"]["links"], name
+        images = a.uns["mantispy"]["image_table"], b.uns["mantispy"]["image_table"]
+        assert images[0].dtypes.astype(str).to_dict() == images[1].dtypes.astype(str).to_dict(), name
 
 
 # --- the profile, on the synthetic export ------------------------------------
@@ -86,7 +89,7 @@ def test_a_compartment_that_is_not_one_to_one_raises(tmp_path, make_cellprofiler
     directory = make_cellprofiler_dir(tmp_path / "dup", one_to_one=False)
     with pytest.raises(ValueError, match="more than one Nuclei"):
         mt.io.read_cellprofiler(directory)
-    adata = mt.io.read_cellprofiler(directory, relations={"Nuclei": {"Cells": "aggregate"}}, aggregate="count")
+    adata = mt.io.read_cellprofiler(directory, relations={"Nuclei": {"Cells": "aggregate"}}, func="count")
     assert adata[:, "Nuclei_count"].X.sum() == 25
 
 
@@ -101,7 +104,7 @@ def test_a_link_nothing_explains_leaves_its_table_out_and_suggests_its_kind(tmp_
     suggestion = "relations={'Spots': {'Cells': 'aggregate'}}"
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         tables = mt.io.read_cellprofiler_csv(directory)
-        adata = mt.io.read_cellprofiler(directory, aggregate="count")
+        adata = mt.io.read_cellprofiler(directory, func="count")
     assert "Spots" not in tables
     assert "Spots_count" not in adata.var_names
     assert caplog.text.count("left out ['Spots']: cannot tell what the link(s) Spots -> Cells mean") == 2
@@ -109,7 +112,7 @@ def test_a_link_nothing_explains_leaves_its_table_out_and_suggests_its_kind(tmp_
     # The root's own links decide what a row is, so they are never guessed.
     with pytest.raises(ValueError, match=re.escape(suggestion)):
         mt.io.read_cellprofiler(directory, root="Spots")
-    adata = mt.io.read_cellprofiler(directory, relations={"Spots": {"Cells": "aggregate"}}, aggregate="count")
+    adata = mt.io.read_cellprofiler(directory, relations={"Spots": {"Cells": "aggregate"}}, func="count")
     assert adata[:, "Spots_count"].X.ravel().tolist()[:2] == [2.0, 0.0]
 
 
@@ -120,7 +123,7 @@ def test_a_wide_export_reads_without_a_fragmentation_warning(tmp_path, make_cell
         warnings.simplefilter("error", pd.errors.PerformanceWarning)
         adata = mt.io.read_cellprofiler(directory)
         # The non-features of the joined objects, which the per-object tables keep, were added one at a time.
-        mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="mean")
+        mt.io.read_cellprofiler(EXPORTS / "beginner", func="mean")
     assert "Nuclei_AreaShape_Area" in adata.var_names
 
 
@@ -164,21 +167,37 @@ def test_a_missing_root_or_a_path_that_is_no_export_says_why(cellprofiler_dir, t
         mt.io.read_cellprofiler(tmp_path / "empty")
 
 
-def test_a_missing_root_names_the_objects_that_could_be_one_on_either_route():
-    """The bonus tutorials name their cells CellProfilerCells or RunCellpose; the two routes raised different errors."""
+def test_a_missing_root_names_every_object_on_either_route():
+    """The bonus tutorials name their cells CellposeCells, which measure nothing and were left out of the names."""
     objects = mt.io.read_cellprofiler_csv(EXPORTS / "translocation")
     for read in (
         lambda: mt.io.read_cellprofiler(EXPORTS / "translocation", root="CellposeCells"),
         lambda: mt.tl.aggregate_objects(objects, root="CellposeCells"),
     ):
-        with pytest.raises(ValueError, match=r"pass root= one of \['Cells', 'Cytoplasm', 'Nuclei'\]"):
+        with pytest.raises(ValueError, match=r"pass root= one of \['Cells \(no features\)', 'Cytoplasm', 'Nuclei'\]"):
             read()
     unlinked = {name: table for name, table in objects.items() if name != "Cytoplasm"}
     for table in unlinked.values():
         table.uns["mantispy"]["links"] = {}
     unlinked["Nuclei"] = unlinked["Nuclei"][:, []]
-    with pytest.raises(ValueError, match=r"pass root= one of \['Cells', 'Nuclei'\]"):
+    with pytest.raises(ValueError, match=r"pass root= one of \['Cells \(no features\)', 'Nuclei \(no features\)'\]"):
         mt.tl.aggregate_objects(unlinked, root="CellposeCells")
+
+
+def test_a_path_that_is_not_an_export_names_the_right_one(tmp_path):
+    """A missing path, one table of an export, and a spreadsheet export given to the database reader all said only that no export was found."""
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        mt.io.read_cellprofiler(tmp_path / "nope")
+    with pytest.raises(FileNotFoundError, match="pass the directory that holds it"):
+        mt.io.read_cellprofiler(EXPORTS / "beginner" / "MyExpt_Cells.csv")
+    with pytest.raises(FileNotFoundError, match="ExportToSpreadsheet export; read it with mt.io.read_cellprofiler_csv"):
+        mt.io.read_cellprofiler_sqlite(EXPORTS / "beginner")
+
+
+@pytest.mark.parametrize("func", [True, "sum"])
+def test_func_that_names_no_statistic_is_refused(func):
+    with pytest.raises(ValueError, match="func must name one or more of"):
+        mt.io.read_cellprofiler(EXPORTS / "beginner", func=func)
 
 
 def test_a_3d_export_is_refused(tmp_path, make_cellprofiler_dir):
@@ -214,6 +233,16 @@ def test_image_table_holds_every_image_keyed_by_image_id(cellprofiler_dir):
     assert set(adata.obs["Metadata_ImageID"]) == set(table.index)
     assert {"Count_Cells", "Metadata_Plate", "ImageQuality_FocusScore_DNA"} <= set(table.columns)
     assert validate(adata).ok, validate(adata).errors
+
+
+def test_the_image_table_keeps_every_image_measurement_once():
+    """It kept only quality and counts, so the thresholds of an image were lost, and every object held its own copy."""
+    objects = mt.io.read_cellprofiler_csv(EXPORTS / "beginner")
+    table = objects["Cells"].uns["mantispy"]["image_table"]
+    assert [c for c in table.columns if c.startswith("Threshold_")]
+    assert not [c for c in table.columns if c.startswith(("ModuleError_", "ExecutionTime_"))]
+    assert all(table is objects[name].uns["mantispy"]["image_table"] for name in objects)
+    assert not [name for name in mt.io.read_cellprofiler(EXPORTS / "beginner").var_names if "Threshold" in name]
 
 
 def test_link_columns_to_objects_without_a_table_are_left_out(tmp_path, make_cellprofiler_dir, caplog):
@@ -380,6 +409,9 @@ def test_an_image_only_export_gives_one_row_per_image(tmp_path, source):
     assert set(adata.var["feature_group"]) == {"ImageQuality"}
     mt.io.write(adata, tmp_path / "qc.h5ad")
     assert mt.io.read(tmp_path / "qc.h5ad").n_obs == 3
+    # Asked for cells, the read returned the images.
+    with pytest.raises(ValueError, match="no 'Cells' table.*image measurements only"):
+        mt.io.read_cellprofiler(source, root="Cells")
 
 
 def test_an_export_of_image_metadata_only_reads_as_a_table_without_features(tmp_path, caplog):
@@ -519,7 +551,7 @@ def test_the_per_object_tables_keep_what_is_not_a_feature_in_obs():
     raw = pd.read_csv(EXPORTS / "beginner" / "MyExpt_Nucleoli.csv")
     distance = tables["Nucleoli"].obs["Nucleoli_Distance_Centroid_Nuclei"]
     np.testing.assert_allclose(distance.to_numpy(), raw["Distance_Centroid_Nuclei"].to_numpy())
-    profile = mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="mean").obs
+    profile = mt.io.read_cellprofiler(EXPORTS / "beginner", func="mean").obs
     assert not [c for c in profile if c.startswith(("Cells_", "Cytoplasm_", "Nuclei_", "Nucleoli_"))]
 
 
@@ -652,7 +684,10 @@ def test_a_missing_value_of_a_child_is_skipped(beginner):
 def test_without_aggregate_children_are_named_in_one_line(caplog):
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         adata = mt.io.read_cellprofiler(EXPORTS / "beginner")
-    assert "['Nucleoli'], of which one Cells can have several; pass aggregate=" in caplog.text
+    assert (
+        "['Nucleoli'], of which one Cells can have several; pass func= (for example func=('count', 'mean'))"
+        in caplog.text
+    )
     assert not [name for name in adata.var_names if name.startswith("Nucleoli_")]
     assert "aggregation" not in adata.var
 
@@ -660,7 +695,7 @@ def test_without_aggregate_children_are_named_in_one_line(caplog):
 def test_children_linking_to_no_root_are_counted_in_one_warning(caplog):
     """PERISCOPE: a sixth of the foci lie outside cells; three info lines per site were invisible at the default level."""
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
-        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", aggregate="count")
+        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count")
     lines = [record.getMessage() for record in caplog.records if "link to no Cells" in record.getMessage()]
     assert lines == [
         "left out 3 of 9 BarcodeFoci, 3 of 9 Foci, 3 of 3 Foci_NonCellEdge object(s), which link to no Cells; "
@@ -683,14 +718,14 @@ def test_aggregated_areas_are_not_scored_as_cell_areas_and_names_keep_the_statis
 
 
 def test_cellprofilers_own_means_are_left_out_only_where_mean_replaces_them():
-    """aggregate='count' or 'median' dropped Nuclei_Mean_Nucleoli_* and put nothing in their place."""
+    """func='count' or 'median' dropped Nuclei_Mean_Nucleoli_* and put nothing in their place."""
 
     def means(adata):
         return [name for name in adata.var_names if name.startswith("Nuclei_Mean_Nucleoli_")]
 
-    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="count"))
-    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="median"))
-    assert not means(mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate=("count", "mean")))
+    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", func="count"))
+    assert means(mt.io.read_cellprofiler(EXPORTS / "beginner", func="median"))
+    assert not means(mt.io.read_cellprofiler(EXPORTS / "beginner", func=("count", "mean")))
 
 
 def test_strict_counts_compartments_and_not_what_a_filter_left_out(caplog):
@@ -722,7 +757,7 @@ def test_a_carrier_that_was_measured_rolls_up_with_its_object(tmp_path):
     shutil.copytree(EXPORTS / "beginner", directory)
     path = directory / "MyExpt_NucleoliChildObjects.csv"
     pd.read_csv(path).assign(AreaShape_Area=1.0).to_csv(path, index=False)
-    adata = mt.io.read_cellprofiler(directory, aggregate="count")
+    adata = mt.io.read_cellprofiler(directory, func="count")
     np.testing.assert_array_equal(adata[:, "NucleoliChildObjects_count"].X, adata[:, "Nucleoli_count"].X)
 
 

@@ -233,7 +233,7 @@ class Omissions:
     unexplained: dict[tuple[str, str], str] = field(default_factory=dict)
     #: Whether the export held its pipeline, which the message about `unexplained` says.
     pipeline: bool = True
-    #: Objects of which one root has several, left out without ``aggregate=``.
+    #: Objects of which one root has several, left out without ``func=``.
     several: set[str] = field(default_factory=set)
     #: Objects with no link to the root.
     unlinked: set[str] = field(default_factory=set)
@@ -259,7 +259,7 @@ class Omissions:
             )
         if self.several:
             log.warning(
-                "left out %s, of which one %s can have several; pass aggregate= (for example aggregate='mean') to "
+                "left out %s, of which one %s can have several; pass func= (for example func=('count', 'mean')) to "
                 "roll them into it",
                 sorted(self.several),
                 self.root,
@@ -317,16 +317,15 @@ def statistics(func: str | Sequence[str]) -> tuple[str, ...]:
     Raises:
         ValueError: A name is not one of :data:`STATISTICS`, or none is given.
     """
-    names = (func,) if isinstance(func, str) else tuple(func)
+    names = (func,) if isinstance(func, str) else tuple(func) if isinstance(func, Sequence) else ()
     if not names or not set(names) <= set(STATISTICS):
         raise ValueError(f"func must name one or more of {STATISTICS}, got {func!r}")
     return names
 
 
-def candidate_roots(tables: Mapping[str, AnnData], links: Mapping[str, Mapping[str, str]]) -> list[str]:
-    """The objects worth naming as a root: those with features or with a link to another table, else every object."""
-    linked = {name for edge in link_edges(links) for name in edge[:2]}
-    return sorted(name for name in tables if tables[name].n_vars or name in linked) or sorted(tables)
+def candidate_roots(tables: Mapping[str, AnnData]) -> list[str]:
+    """Every object a root can be, those without a feature marked as such."""
+    return sorted(name if tables[name].n_vars else f"{name} (no features)" for name in tables)
 
 
 def _take(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
@@ -485,7 +484,7 @@ def combine(
         links.setdefault(child, {}).update(parents)
     skipped = set(carriers(links, {name: t.n_vars > 0 for name, t in tables.items()}))
     if root not in tables:
-        raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables, links)}")
+        raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables)}")
     edges = [
         (child, parent, kind)
         for child, parent, kind in link_edges(links)
