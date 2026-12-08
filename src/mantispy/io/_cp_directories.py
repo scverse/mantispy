@@ -20,7 +20,7 @@ from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.provenance import record_params
 from mantispy.io._cellprofiler import _kind, _profile, _read_tables
-from mantispy.io._profiles import Unmatched
+from mantispy.io._profiles import Unmatched, read
 
 
 def _rolled_objects(var: pd.DataFrame) -> set[str]:
@@ -260,8 +260,6 @@ def _write(files: Sequence[Path], out: Path, var: pd.DataFrame, uns: dict[str, A
     """
     from anndata.experimental import concat_on_disk
     from anndata.io import write_elem
-
-    from mantispy.io._profiles import read
 
     concat_on_disk([str(file) for file in files], out, join="inner")
     if out.suffix == ".zarr":
