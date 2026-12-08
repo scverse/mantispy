@@ -54,7 +54,7 @@ class RawExport:
 
     Attributes:
         image: The image table: ``ImageNumber``, the ``Count_<Object>`` columns, image metadata and measurements.
-        objects: One table per object that has rows, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
+        objects: One table per object, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
         pipeline: The pipeline text the export stores, or ``None``.
         renamed_image_number: Whether an imported ``Metadata_ImageNumber`` was renamed.
     """

@@ -1032,3 +1032,23 @@ def test_the_objects_a_filter_or_a_border_discard_makes_are_linked(tmp_path):
     assert tables["FilteredNuclei"].uns["mantispy"]["links"] == {"Nuclei": "subset"}
     assert tables["Cells"].uns["mantispy"]["links"]["FilteredNuclei"] == "compartment"
     assert tables["BigCells"].uns["mantispy"]["links"] == {"Cells": "subset"}
+
+
+@pytest.mark.parametrize("source", ["beginner", "beginner_combined"])
+def test_an_export_that_found_no_object_keeps_its_images(tmp_path, source):
+    """ExportToSpreadsheet writes header-only object tables for a site without objects, which read as no export at all."""
+    directory = tmp_path / source
+    shutil.copytree(EXPORTS / source, directory)
+    for path in directory.glob("*.csv"):
+        if path.name.endswith("Image.csv"):
+            image = pd.read_csv(path)
+            image[[c for c in image.columns if c.startswith("Count_")]] = 0
+            image.to_csv(path, index=False)
+        elif not path.name.endswith("Experiment.csv"):
+            lines = path.read_text().splitlines(keepends=True)
+            path.write_text("".join(lines[: 2 if lines[0].startswith("Image,") else 1]))
+    tables = mt.io.read_cellprofiler_csv(directory)
+    assert list(tables) == ["Image"]
+    assert len(tables["Image"].uns["mantispy"]["image_table"]) == len(
+        pd.read_csv(EXPORTS / "beginner" / "MyExpt_Image.csv")
+    )
