@@ -1052,3 +1052,86 @@ def test_an_export_that_found_no_object_keeps_its_images(tmp_path, source):
     assert len(tables["Image"].uns["mantispy"]["image_table"]) == len(
         pd.read_csv(EXPORTS / "beginner" / "MyExpt_Image.csv")
     )
+
+
+def _periscope_site(tmp_path, site, *, empty=()):
+    """A copy of the PERISCOPE site as `site`, with the tables of `empty` cut to their header and counted 0."""
+    directory = tmp_path / f"s{site}"
+    shutil.copytree(EXPORTS / "periscope_site21", directory)
+    image = pd.read_csv(directory / "Image.csv").assign(Metadata_Site=site)
+    image.assign(**{f"Count_{name}": 0 for name in empty}).to_csv(directory / "Image.csv", index=False)
+    for name in empty:
+        pd.read_csv(directory / f"{name}.csv").iloc[:0].to_csv(directory / f"{name}.csv", index=False)
+    return directory
+
+
+def test_a_site_that_found_no_object_adds_its_images(tmp_path):
+    """Every pooled screen has such a site, and a list holding one stopped with a bare StopIteration."""
+    objects = ["Cells", "Cytoplasm", "Nuclei", "Foci", "Foci_PreMask", "BarcodeFoci", "Foci_NonCellEdge"]
+    objects += ["RelateObjects", "Resize_Foci", "ResizeCells", "ResizeNuclei", "ResizeConfluent", "ConfluentRegions"]
+    sites = [_periscope_site(tmp_path, 21), _periscope_site(tmp_path, 22, empty=objects)]
+    adata = mt.io.read_cellprofiler(sites, aggregate="mean")
+    assert adata.n_obs == mt.io.read_cellprofiler(sites[0]).n_obs
+    assert set(adata.uns["mantispy"]["image_table"]["Metadata_Site"]) == {21, 22}
+
+
+def test_a_score_needs_its_column_in_one_export_only(tmp_path):
+    """A site whose foci tables are empty has no score column, which stopped the whole read."""
+    foci = ["Foci", "Foci_PreMask", "BarcodeFoci", "Foci_NonCellEdge", "RelateObjects", "Resize_Foci"]
+    sites = [_periscope_site(tmp_path, 21), _periscope_site(tmp_path, 22, empty=foci)]
+    score = "Foci_Barcode_MatchedTo_Score"
+    adata = mt.io.read_cellprofiler(sites, aggregate="count", score=score)
+    column = adata.obs["Foci_Barcode_MatchedTo_GeneCode_majority_score"]
+    second = adata.obs_names.str.startswith("s22:")
+    assert column[second].isna().all() and column[~second].notna().any()
+    assert (adata[second, "Foci_count"].X == 0).all()
+    with pytest.raises(KeyError, match="in any export"):
+        mt.io.read_cellprofiler(sites, aggregate="count", score="Nope")
+
+
+def test_metadata_one_export_lacks_is_missing_there_not_made_up(tmp_path):
+    """Metadata_Site of an export without it read 0, and a control flag it lacked read True."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    path = sites[0] / "MyExpt_Image.csv"
+    pd.read_csv(path).assign(Metadata_IsControl=False).to_csv(path, index=False)
+    path = sites[1] / "MyExpt_Image.csv"
+    pd.read_csv(path).drop(columns="Metadata_Site").to_csv(path, index=False)
+    obs = mt.io.read_cellprofiler(sites).obs
+    second = obs.index.str.startswith("s2:")
+    assert obs.loc[second, "Metadata_Site"].isna().all()
+    assert (obs.loc[~second, "Metadata_Site"] == 1).all()
+    assert obs.loc[second, "Metadata_IsControl"].isna().all()
+    assert not obs.loc[~second, "Metadata_IsControl"].any()
+
+
+def test_cellprofilers_own_means_stay_in_a_list_read_without_mean(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2, children=False)]
+    adata = mt.io.read_cellprofiler(sites, aggregate="count")
+    assert [name for name in adata.var_names if name.startswith("Nuclei_Mean_Nucleoli_")]
+
+
+def test_a_list_read_refuses_what_it_cannot_read_before_reading(tmp_path, caplog):
+    """A bad out= suffix failed after every export was read, a repeated path was read once, and a wrong root reported a channel."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    with pytest.raises(ValueError, match=r"\.h5ad or \.zarr"):
+        mt.io.read_cellprofiler(sites, out=tmp_path / "cells.h5")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["s1", "s2"]
+    with pytest.raises(ValueError, match="more than once"):
+        mt.io.read_cellprofiler([*sites, sites[0]])
+    with pytest.raises(ValueError, match="no 'Spots' table"):
+        mt.io.read_cellprofiler(sites, root="Spots", exclude_channels="OrigDNA")
+    with pytest.raises(ValueError, match="relative to the export"):
+        mt.io.read_cellprofiler(sites, files={"Nucleoli": sites[0] / "MyExpt_Nucleoli.csv"})
+    platemap = pd.DataFrame({"Metadata_Well": ["Z99"], "Metadata_Perturbation": ["x"]})
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.io.read_cellprofiler(sites, platemap=platemap)
+    assert caplog.text.count("have no row in the platemap") == 1
+
+
+def test_exports_of_the_same_name_and_a_stray_database_are_told_apart(tmp_path):
+    """Two directories both named analysis shared their observation names; a Thumbs.db made a directory a database."""
+    sites = [_site(tmp_path / plate, "analysis", site=site) for plate, site in (("p1", 1), ("p2", 2))]
+    (tmp_path / "thumbs").mkdir()
+    (tmp_path / "thumbs" / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
+    adata = mt.io.read_cellprofiler([*sites, tmp_path / "thumbs"], skip_non_exports=True)
+    assert {name.split(":")[0] for name in adata.obs_names} == {"p1/analysis", "p2/analysis"}

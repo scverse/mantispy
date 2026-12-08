@@ -20,6 +20,7 @@ from mantispy._core.logging import get_logger
 from mantispy._core.provenance import record_params
 from mantispy.io._cellprofiler import _kind, _profile, _read_tables
 from mantispy.io._cp_links import Omissions
+from mantispy.tl._aggregate_objects import candidate_roots, categorical_annotation, replaced_means
 
 
 def _rolled_objects(var: pd.DataFrame) -> set[str]:
@@ -42,12 +43,27 @@ def _owner(column: str, objects: set[str]) -> str | None:
     return max((name for name in objects if column.startswith(f"{name}_")), key=len, default=None)
 
 
+def _counted(column: str, rolled: set[str], absent: set[str]) -> bool:
+    """Whether `column` belongs to a rolled-up object whose table was exported, so that lacking it means none of them."""
+    owner = _owner(column, rolled)
+    return owner is not None and owner not in absent
+
+
+def _labels(paths: Sequence[Path]) -> list[str]:
+    """A name for each of `paths`, its own name or, where two share it, as many of its last parts as tell them apart."""
+    for depth in range(1, max(len(path.parts) for path in paths) + 1):
+        labels = ["/".join(path.parts[-depth:]) for path in paths]
+        if len(set(labels)) == len(labels):
+            return labels
+    return [str(path) for path in paths]
+
+
 def _conform(
     adata: AnnData, var: pd.DataFrame, dtypes: Mapping[str, Any], rolled: set[str], absent: set[str]
 ) -> AnnData:
     """`adata` with the features of `var` and the ``obs`` columns of `dtypes`, in their order.
 
-    A roll-up count it lacks is 0, as is an integer ``obs`` column such as the number of distinct barcodes; any other is missing.
+    A roll-up count it lacks is 0, as is an integer ``obs`` column of a rolled-up object, such as the number of distinct barcodes; any other is missing.
     Everything of the objects in `absent` is missing, as their table was not exported.
     """
     columns = adata.var_names.get_indexer(var.index)
@@ -58,7 +74,7 @@ def _conform(
     obs = as_frame(adata.obs)
     added = {
         column: pd.Series(
-            0 if pd.api.types.is_integer_dtype(dtype) and _owner(column, rolled) not in absent else None,
+            0 if pd.api.types.is_integer_dtype(dtype) and _counted(column, rolled, absent) else None,
             index=obs.index,
             dtype=dtype,
         )
@@ -66,7 +82,7 @@ def _conform(
         if column not in obs
     }
     obs = pd.concat([obs, pd.DataFrame(added, index=obs.index)], axis=1)[list(dtypes)]
-    nullable = {column: dtype for column, dtype in dtypes.items() if isinstance(dtype, pd.Int64Dtype)}
+    nullable = {column: dtype for column, dtype in dtypes.items() if isinstance(dtype, pd.Int64Dtype | pd.BooleanDtype)}
     obs = obs.astype(nullable)
     return AnnData(X=X, obs=obs, var=var, uns=adata.uns)
 
@@ -85,13 +101,17 @@ def read_directories(
     Each export is read and rolled up on its own, and either kept or, with `out`, written to a part file and dropped.
     The parts are then given the same features and ``obs`` columns and stacked once.
     """
-    from mantispy.tl._aggregate_objects import candidate_roots, categorical_annotation
-
     log = get_logger()
     root = profile["root"]
     target = Path(out) if out is not None else None
+    if target is not None and target.suffix not in (".h5ad", ".zarr"):
+        raise ValueError(f"out= must end in .h5ad or .zarr, got {target.name!r}")
     if target is not None and importlib.util.find_spec("dask") is None:
         raise ImportError("read_cellprofiler(out=...) needs dask; install it with pip install 'mantispy[lazy]'")
+    if repeated := sorted({str(path) for path in paths if paths.count(path) > 1}):
+        raise ValueError(f"{repeated} are listed more than once")
+    if len(paths) > 1 and any(Path(file).is_absolute() for file in (read["files"] or {}).values()):
+        raise ValueError("files= names a table inside each export; give names relative to the export, not a path")
     kinds: dict[Path, str] = {}
     others = []
     for path in paths:
@@ -110,6 +130,7 @@ def read_directories(
         raise FileNotFoundError(f"none of the {len(paths)} paths is a CellProfiler export")
 
     several = len(kinds) > 1
+    labels = dict(zip(kinds, _labels(list(kinds)), strict=True))
     seen: dict[str, Path] = {}
     images: list[pd.DataFrame] = []
     parts: list[AnnData] = []
@@ -119,6 +140,8 @@ def read_directories(
     candidates: set[str] = set()
     # What every export leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
+    # Rows the platemap does not name, counted over the read and logged once.
+    unmatched: list[int] = [0, 0]
     files: list[Path] = []
     with (
         tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.")
@@ -126,9 +149,8 @@ def read_directories(
         else nullcontext(None)
     ) as scratch:
         for path, kind in kinds.items():
-            tables = _read_tables(
-                path, kind, run=path.name if several else None, root=root, omissions=omissions, **read
-            )
+            label = labels[path]
+            tables = _read_tables(path, kind, run=label if several else None, root=root, omissions=omissions, **read)
             image_table = next(iter(tables.values())).uns["mantispy"]["image_table"]
             for image_id in image_table.index:
                 if (other := seen.setdefault(image_id, path)) != path:
@@ -138,24 +160,36 @@ def read_directories(
                     )
             images.append(image_table)
             if list(tables) == ["Image"]:
-                image_only.append(_profile(tables, **profile))
+                image_only.append(_profile(tables, unmatched=unmatched, **profile))
             elif root not in tables:
-                without_root.append(path.name)
+                without_root.append(label)
                 links = {name: table.uns["mantispy"]["links"] for name, table in tables.items()}
                 candidates |= set(candidate_roots(tables, links))
             else:
-                part = _profile(tables, omissions=omissions, **profile)
+                part = _profile(tables, omissions=omissions, unmatched=unmatched, **profile)
                 if several and not profile["index_columns"]:
-                    part.obs_names = [f"{path.name}:{name}" for name in part.obs_names]
+                    part.obs_names = [f"{label}:{name}" for name in part.obs_names]
                 if scratch is not None:
                     files.append(Path(scratch) / f"{len(files)}.h5ad")
                     part.write_h5ad(files[-1])
                     # Only the annotation is kept; the matrix is on disk.
                     part = AnnData(obs=as_frame(part.obs), var=as_frame(part.var), uns=part.uns)
                 parts.append(part)
-                sources.append(path.name)
+                sources.append(label)
         omissions.log()
+        if unmatched[0]:
+            log.warning(
+                "%d of %d rows have no row in the platemap, so they lack its columns", unmatched[0], unmatched[1]
+            )
+        if not parts and not image_only:
+            raise ValueError(
+                f"there is no {root!r} table in any of the {len(kinds)} exports; pass root= one of {sorted(candidates)}"
+            )
         profile["exclude"].check()
+        if profile["score"] is not None and parts and not omissions.scored:
+            raise KeyError(
+                f"score {profile['score']!r} is not a column of the objects rolled into {root} in any export"
+            )
         if without_root and (parts or image_only):
             log.warning("found no %s in %s; their images are in uns['mantispy']['image_table']", root, without_root)
         if parts and image_only:
@@ -163,11 +197,6 @@ def read_directories(
                 "%d exports measure images only; their images are in uns['mantispy']['image_table']", len(image_only)
             )
         if not parts:
-            if not image_only:
-                raise ValueError(
-                    f"there is no {root!r} table in any of the {len(kinds)} exports; pass root= one of "
-                    f"{sorted(candidates)}"
-                )
             parts = image_only
             if scratch is not None:
                 files = [Path(scratch) / f"{position}.h5ad" for position in range(len(parts))]
@@ -191,17 +220,18 @@ def read_directories(
                 raise ValueError(f"{message}; pass strict=False to give them NaN")
             log.warning("%s; their roll-ups are NaN there", message)
         # An export without a child keeps CellProfiler's own means of it, which the roll-up replaces in the others.
-        if "aggregation" in var:
-            means = tuple(f"{owner}_Mean_{child}_" for owner in var["object"].dropna().unique() for child in rolled)
-            var = var.loc[~var.index.str.startswith(means)]
+        var = var.loc[~replaced_means(var, profile["func"] or ())]
         var = categorical_annotation(var.copy(), variables)
         dtypes: dict[str, Any] = {}
         for part in parts:
             for column, dtype in as_frame(part.obs).dtypes.items():
                 dtypes.setdefault(str(column), dtype)
-        # A column some export cannot fill holds missing values, which a plain integer cannot.
+        # A column some export lacks and cannot count as 0 holds missing values, which a plain integer or bool cannot.
         for column, dtype in dtypes.items():
-            if pd.api.types.is_integer_dtype(dtype) and _owner(column, rolled) in set().union(*absent):
+            lacking = [gap for part, gap in zip(parts, absent, strict=True) if column not in part.obs]
+            if lacking and pd.api.types.is_bool_dtype(dtype):
+                dtypes[column] = pd.BooleanDtype()
+            elif pd.api.types.is_integer_dtype(dtype) and any(not _counted(column, rolled, gap) for gap in lacking):
                 dtypes[column] = pd.Int64Dtype()
         shell = AnnData(uns={"mantispy": {**parts[0].uns["mantispy"], "image_table": pd.concat(images)}})
         record_params(shell, "read_cellprofiler", {"path": [str(path) for path in kinds], **params})

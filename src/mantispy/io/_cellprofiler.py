@@ -487,6 +487,7 @@ def _profile(
     score: str | None = None,
     omissions: Omissions | None = None,
     exclude: ChannelFilter | None = None,
+    unmatched: list[int] | None = None,
 ) -> AnnData:
     """One export's tables as one profile: the image-only table without bookkeeping, or every root with its objects joined and rolled up."""
     if list(tables) == ["Image"]:
@@ -494,7 +495,7 @@ def _profile(
         adata.obs = profile_obs(as_frame(adata.obs), "Image")
     else:
         adata = combine(tables, root, func=func, strict=strict, omissions=omissions, score=score, exclude=exclude)
-    return _index(adata, platemap=platemap, index_columns=index_columns)
+    return _index(adata, platemap=platemap, index_columns=index_columns, unmatched=unmatched)
 
 
 def read_cellprofiler(

@@ -335,8 +335,13 @@ def _ancestor_name(path: Path, depth: int) -> str:
     return base.name if depth == 1 else base.parents[depth - 2].name
 
 
-def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd.DataFrame:
-    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one."""
+def _join_platemap(
+    obs: pd.DataFrame, platemap: str | Path | pd.DataFrame, unmatched: list[int] | None = None
+) -> pd.DataFrame:
+    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one.
+
+    The rows it does not name are logged, or added to `unmatched`, the count and the total, for a caller that logs them once.
+    """
     frame = platemap.copy() if isinstance(platemap, pd.DataFrame) else _read_frame(Path(platemap))
     if "Metadata_Well" not in frame:
         raise ValueError("platemap must contain a 'Metadata_Well' column")
@@ -355,25 +360,29 @@ def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd
             f"such as {duplicated.head(3).to_dict('records')}, which would multiply the rows of those "
             "wells. De-duplicate the platemap first."
         ) from error
-    unmatched = int((joined.pop("_platemap_match") == "left_only").sum())
-    if unmatched:
+    missed = int((joined.pop("_platemap_match") == "left_only").sum())
+    if unmatched is not None:
+        unmatched[0] += missed
+        unmatched[1] += len(joined)
+    elif missed:
         get_logger().warning(
-            "%d of %d rows have no row in the platemap %s, so they lack its columns",
-            unmatched,
-            len(joined),
-            on,
+            "%d of %d rows have no row in the platemap %s, so they lack its columns", missed, len(joined), on
         )
     joined.index = obs.index
     return categorize_metadata(joined)
 
 
 def _index(
-    adata: ad.AnnData, *, platemap: str | Path | pd.DataFrame | None, index_columns: Sequence[str] | None
+    adata: ad.AnnData,
+    *,
+    platemap: str | Path | pd.DataFrame | None,
+    index_columns: Sequence[str] | None,
+    unmatched: list[int] | None = None,
 ) -> ad.AnnData:
-    """`adata` with `platemap` joined onto ``obs`` and ``obs`` indexed by `index_columns`."""
+    """`adata` with `platemap` joined onto ``obs``, as :func:`_join_platemap` joins it, and ``obs`` indexed by `index_columns`."""
     obs = as_frame(adata.obs)
     if platemap is not None:
-        obs = _join_platemap(obs, platemap)
+        obs = _join_platemap(obs, platemap, unmatched)
     if index_columns:
         if missing := [column for column in index_columns if column not in obs.columns]:
             raise KeyError(f"index columns not in metadata: {missing}")
