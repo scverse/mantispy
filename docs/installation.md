@@ -29,7 +29,7 @@ pip install git+https://github.com/scverse/mantispy.git  # or with pip
 
 ### Images and segmentations
 
-{func}`~mantispy.io.read_cellprofiler_zarr`, {func}`~mantispy.io.read_cellprofiler_gallery`, {func}`~mantispy.ds.jump_plate` and {func}`~mantispy.ds.blobs` read images into `SpatialData`:
+{func}`~mantispy.io.read_cellprofiler_spatialdata`, {func}`~mantispy.io.read_cellprofiler_gallery`, {func}`~mantispy.ds.jump_plate` and {func}`~mantispy.ds.blobs` read images into `SpatialData`:
 
 ```console
 uv add 'mantispy[images]'  # in a uv project

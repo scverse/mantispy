@@ -14,13 +14,13 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
+from mantispy._core._objects import Omissions, candidate_roots, categorical_annotation, replaced_means
 from mantispy._core._reduce import get_matrix
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.provenance import record_params
 from mantispy.io._cellprofiler import _kind, _profile, _read_tables
-from mantispy.io._cp_links import Omissions
-from mantispy.tl._aggregate_objects import candidate_roots, categorical_annotation, replaced_means
+from mantispy.io._profiles import Unmatched
 
 
 def _rolled_objects(var: pd.DataFrame) -> set[str]:
@@ -63,7 +63,7 @@ def _conform(
 ) -> AnnData:
     """`adata` with the features of `var` and the ``obs`` columns of `dtypes`, in their order.
 
-    A roll-up count it lacks is 0, as is an integer ``obs`` column of a rolled-up object, such as the number of distinct barcodes; any other is missing.
+    A roll-up count it lacks is 0, as is an integer ``obs`` column of a rolled-up object; any other is missing.
     Everything of the objects in `absent` is missing, as their table was not exported.
     """
     columns = adata.var_names.get_indexer(var.index)
@@ -95,10 +95,12 @@ def read_directories(
     params: Mapping[str, Any],
     skip_non_exports: bool,
     out: str | Path | None,
+    images_only: bool = True,
 ) -> AnnData:
     """The profile of several exports, as :func:`~mantispy.io.read_cellprofiler` documents it.
 
     Each export is read and rolled up on its own, and either kept or, with `out`, written to a part file and dropped.
+    Exports of image measurements only give one row per image when `images_only` allows it and no export has a root.
     The parts are then given the same features and ``obs`` columns and stacked once.
     """
     log = get_logger()
@@ -141,7 +143,7 @@ def read_directories(
     # What every export leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
     # Rows the platemap does not name, counted over the read and logged once.
-    unmatched: list[int] = [0, 0]
+    unmatched = Unmatched()
     files: list[Path] = []
     with (
         tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.")
@@ -163,8 +165,7 @@ def read_directories(
                 image_only.append(_profile(tables, unmatched=unmatched, **profile))
             elif root not in tables:
                 without_root.append(label)
-                links = {name: table.uns["mantispy"]["links"] for name, table in tables.items()}
-                candidates |= set(candidate_roots(tables, links))
+                candidates |= set(candidate_roots(tables))
             else:
                 part = _profile(tables, omissions=omissions, unmatched=unmatched, **profile)
                 if several and not profile["index_columns"]:
@@ -177,13 +178,15 @@ def read_directories(
                 parts.append(part)
                 sources.append(label)
         omissions.log()
-        if unmatched[0]:
-            log.warning(
-                "%d of %d rows have no row in the platemap, so they lack its columns", unmatched[0], unmatched[1]
-            )
+        unmatched.log()
         if not parts and not image_only:
             raise ValueError(
                 f"there is no {root!r} table in any of the {len(kinds)} exports; pass root= one of {sorted(candidates)}"
+            )
+        if not parts and not images_only:
+            raise ValueError(
+                f"there is no {root!r} table in any of the {len(kinds)} exports, of which {len(image_only)} hold image "
+                "measurements only; leave root= out to read one row per image"
             )
         profile["exclude"].check()
         if profile["score"] is not None and parts and not omissions.scored:
@@ -234,7 +237,8 @@ def read_directories(
             elif pd.api.types.is_integer_dtype(dtype) and any(not _counted(column, rolled, gap) for gap in lacking):
                 dtypes[column] = pd.Int64Dtype()
         shell = AnnData(uns={"mantispy": {**parts[0].uns["mantispy"], "image_table": pd.concat(images)}})
-        record_params(shell, "read_cellprofiler", {"path": [str(path) for path in kinds], **params})
+        recorded = {**params, "root": root if parts is not image_only else None}
+        record_params(shell, "read_cellprofiler", {"path": [str(path) for path in kinds], **recorded})
         if target is None:
             result = ad.concat(
                 [_conform(part, var, dtypes, rolled, gap) for part, gap in zip(parts, absent, strict=True)],
