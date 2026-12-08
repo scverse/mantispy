@@ -94,7 +94,9 @@ def aggregate_objects(
         An object-resolution :class:`~anndata.AnnData` with the root's features, those of the joined objects, and per child the column ``<Child>_count`` and ``<Child>_<column>_<stat>`` for each of its features and statistics.
         ``var`` keeps the parsed annotation of the child's column and adds ``aggregation``, the statistic, and ``parent``, the root.
         With ``"mean"``, CellProfiler's own ``<Parent>_Mean_<Child>_`` columns are left out for each child rolled up here.
-        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out, and per summarised column ``<column>_majority`` (the most common value, as text), ``<column>_fraction`` (the share of the root's children that hold it), ``<column>_n_distinct`` (the number of distinct values, 0 without a child) and ``<column>_tie`` (whether another value is as common, missing without a child).
+        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out.
+        Per summarised column it adds ``<column>_majority``, the most common value as text, and ``<column>_fraction``, the share of the root's children that hold it.
+        ``<column>_n_distinct`` counts the distinct values, 0 without a child, and ``<column>_tie`` says whether another value is as common, missing without a child.
         With `score`, ``<column>_majority_score`` holds its mean over the children that hold the most common value.
 
     Raises:

@@ -255,6 +255,8 @@ def test_each_reader_points_at_the_other_layout(gallery: Path, export: Path, tmp
 def test_read_cellprofiler_reads_a_gallery_plate_from_its_csv_exports_without_images(unlocated_gallery: Path) -> None:
     """Every cell of every analysed site, as the CSVs hold them; reading through the masks loaded each image and dropped cells."""
     shutil.rmtree(unlocated_gallery / "images")
+    # Only the CSV exports were downloaded, which the plate was looked up from the load_data_csv tree without.
+    shutil.rmtree(unlocated_gallery / "workspace/load_data_csv")
     sites = sorted((unlocated_gallery / "workspace/analysis" / BATCH / PLATE / "analysis").iterdir())
     cells = pd.concat([pd.read_csv(site / "Cells.csv") for site in sites], ignore_index=True)
 
@@ -302,23 +304,22 @@ def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, ma
         mt.io.read_cellprofiler(export.parent)
 
 
-def test_the_export_route_leaves_out_excluded_channels(export):
-    for path in export.rglob("*.h5ad"):
-        table = ad.read_h5ad(path)
-        table.var["channel"] = pd.Categorical(["DNA|ER", *[None] * (table.n_vars - 1)])
-        table.write_h5ad(path)
+def test_the_export_route_parses_its_names_and_honours_the_read_options(export):
+    """The export's names were never parsed, so no feature had a channel to exclude, and sentinels and strict did nothing."""
     everything = mt.io.read_cellprofiler(export)
-    assert everything.var["channel"].dropna().to_list() == ["DNA|ER"]
-    channel = "DNA"
-    adata = mt.io.read_cellprofiler(export, exclude_channels=channel)
-    assert 0 < adata.n_vars < everything.n_vars
-    assert channel not in {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    assert everything.var.loc["Cells__Intensity_MeanIntensity_DNA", "channel"] == "DNA"
+    adata = mt.io.read_cellprofiler(export, exclude_channels="DNA")
+    assert list(adata.var_names) == [name for name in everything.var_names if not name.endswith("_DNA")]
     with pytest.raises(ValueError, match="Nope"):
         mt.io.read_cellprofiler(export, exclude_channels="Nope")
+    sentinel = np.asarray(everything.X)[0, 0]
+    assert np.isnan(np.asarray(mt.io.read_cellprofiler(export, sentinels=sentinel).X)[0, 0])
+    with pytest.raises(ValueError, match=r"\['strict'\] do not apply"):
+        mt.io.read_cellprofiler(export, strict=True)
 
 
 def test_read_cellprofiler_of_a_gallery_of_several_plates_names_them(gallery: Path) -> None:
-    with pytest.raises(ValueError, match=r"holds 2 plates.*read_cellprofiler_gallery"):
+    with pytest.raises(ValueError, match=r"analysis of 2 plates.*site directories of one.*as a list"):
         mt.io.read_cellprofiler(gallery)
 
 
