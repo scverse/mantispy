@@ -374,6 +374,7 @@ def combine(
     obs = as_frame(base.obs).copy()
     blocks: list[np.ndarray] = [get_matrix(base)]
     variables: list[pd.DataFrame] = [as_frame(base.var)]
+    gathered: dict[str, Any] = {}
     for name in joined:
         _, rows, _, compartment = state[name]
         table = tables[name]
@@ -391,9 +392,14 @@ def combine(
         blocks.append(_gather(get_matrix(table), rows))
         variables.append(as_frame(table.var))
         table_obs = as_frame(table.obs)
-        obs[f"Metadata_{name}ObjectNumber"] = _gather_column(table_obs["Metadata_ObjectNumber"], rows)
-        for column in (c for c in table_obs.columns if c.startswith(f"{name}_")):
-            obs[column] = _gather_column(table_obs[column], rows)
+        gathered[f"Metadata_{name}ObjectNumber"] = _gather_column(table_obs["Metadata_ObjectNumber"], rows)
+        for column in table_obs.columns:
+            if column.startswith(f"{name}_") and not _OBJECT_BOOKKEEPING.search(column):
+                gathered[column] = _gather_column(table_obs[column], rows)
+    # Added in one concat: inserting one column at a time into a wide table trips pandas' fragmentation warning.
+    for column in [c for c in gathered if c in obs]:
+        obs[column] = gathered.pop(column)
+    obs = pd.concat([obs, pd.DataFrame(gathered, index=obs.index)], axis=1)
 
     held = score is not None and any(score in tables[name].obs for name in children)
     report.scored |= held

@@ -119,6 +119,8 @@ def test_a_wide_export_reads_without_a_fragmentation_warning(tmp_path, make_cell
     with warnings.catch_warnings():
         warnings.simplefilter("error", pd.errors.PerformanceWarning)
         adata = mt.io.read_cellprofiler(directory)
+        # The non-features of the joined objects, which the per-object tables keep, were added one at a time.
+        mt.io.read_cellprofiler(EXPORTS / "beginner", aggregate="mean")
     assert "Nuclei_AreaShape_Area" in adata.var_names
 
 
