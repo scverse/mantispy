@@ -525,8 +525,8 @@ def test_lazy_chunks_never_cut_through_a_stored_chunk(tmp_path, monkeypatch):
     bounds = set(np.cumsum(lazy.X.chunks[0]).tolist())
     assert {4000, 8000, n_obs} <= bounds, f"chunks {lazy.X.chunks[0]} cut through a stored chunk"
     assert max(lazy.X.chunks[0]) * n_vars * 8 <= mt.settings.stream_bytes
-    reads = [name for name in lazy.X.dask.layers if name.startswith("from-zarr")]
-    assert [len(lazy.X.dask.layers[name]) for name in reads] == [3], "each stored chunk is read by one task"
+    (read,) = lazy.X.dask.dependencies[lazy.X.name]
+    assert len(lazy.X.dask.layers[read]) == 3, "each stored chunk is read by one task"
     np.testing.assert_array_equal(np.asarray(lazy.X), np.arange(n_obs * n_vars).reshape(n_obs, n_vars))
 
 
