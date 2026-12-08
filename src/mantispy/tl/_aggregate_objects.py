@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 
 from anndata import AnnData
 
+from mantispy._core._links import Findings, check_tables
 from mantispy._core._objects import STATISTICS, combine, statistics
 from mantispy._core.provenance import record_params
 
@@ -47,7 +48,7 @@ def aggregate_objects(
 
     Raises:
         KeyError: `score` is not a column of a child rolled into `root`.
-        ValueError: There is no table for `root`, `func` names an unknown statistic, `relations` names an unknown kind, a compartment is not one to one with its parent, a child links to an object number its parent table lacks, or two result columns share a name.
+        ValueError: There is no table for `root`, `func` names an unknown statistic, `relations` names an unknown kind, the links have an error as :func:`~mantispy.io.validate_links` finds them, or two result columns share a name.
 
     Examples:
         >>> import mantispy as mt
@@ -55,6 +56,11 @@ def aggregate_objects(
         >>> cells = mt.tl.aggregate_objects(objects, root="Cells", func=("count", "mean"))  # doctest: +SKIP
     """
     stats = statistics(func)
+    # The links are checked first, so that one error lists every problem.
+    findings = Findings(root)
+    findings.add(check_tables(objects, root=root, relations=relations))
+    findings.raise_errors()
+    findings.log()
     adata = combine(dict(objects), root, func=stats, relations=relations, score=score)
     record_params(
         adata, "aggregate_objects", {"root": root, "func": list(stats), "relations": relations, "score": score}

@@ -210,12 +210,70 @@ UNS_RESULTS: tuple[str, ...] = (
 _RESULT_COMPANION_SUFFIXES: tuple[str, ...] = ("_groups", "_summary", "_units", "_prior_df", "_linkage", "_guides")
 
 
+@dataclass(frozen=True)
+class Finding:
+    """One problem :func:`~mantispy.io.validate_links` found in the links between the object tables of an export.
+
+    Attributes:
+        code: What was found, a stable name such as ``"ref.dangling"``.
+        severity: ``"error"``, ``"warning"`` or ``"info"``.
+        objects: The objects involved, the child first where there is a link.
+        count: How many rows, images or objects show it.
+        total: Out of how many.
+        examples: Up to five ``(image, object)`` keys of rows that show it.
+        fix: The argument that resolves it, where one does.
+        message: What was found, in a sentence.
+    """
+
+    code: str
+    severity: str
+    objects: tuple[str, ...]
+    count: int = 0
+    total: int = 0
+    examples: tuple[tuple[Any, int], ...] = ()
+    fix: str | None = None
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class LinkGraph:
+    """The objects of an export and the links between them, as :func:`~mantispy.io.validate_links` read them.
+
+    Attributes:
+        objects: The rows of each object table.
+        links: The kind of each link, by child and then by parent.
+        root: The object the paths start from, or ``None``.
+        reached: How each object reaches `root`: ``"join"`` for at most one per root, ``"aggregate"`` for several.
+    """
+
+    objects: dict[str, int]
+    links: dict[str, dict[str, str]]
+    root: str | None = None
+    reached: dict[str, str] = field(default_factory=dict)
+
+
 @dataclass
 class ValidationReport:
-    """Result of :func:`~mantispy.io.validate`. Truthy when there are no errors."""
+    """Result of :func:`~mantispy.io.validate` and :func:`~mantispy.io.validate_links`. Truthy when there are no errors.
+
+    :func:`~mantispy.io.validate_links` also fills `findings`, whose messages `errors` and `warnings` hold, and `graph`.
+    """
 
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    graph: LinkGraph | None = None
+
+    @classmethod
+    def of(cls, findings: Iterable[Finding], graph: LinkGraph | None = None) -> ValidationReport:
+        """A report of `findings`, with their messages as `errors` and `warnings`."""
+        found = list(findings)
+        return cls(
+            errors=[f.message for f in found if f.severity == "error"],
+            warnings=[f.message for f in found if f.severity == "warning"],
+            findings=found,
+            graph=graph,
+        )
 
     @property
     def ok(self) -> bool:
