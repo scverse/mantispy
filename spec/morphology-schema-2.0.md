@@ -373,7 +373,7 @@ It MAY contain:
 - `Metadata_Well`
 - `Metadata_Site`
 - `Metadata_ImageNumber`
-- CellProfiler image quality measurements
+- CellProfiler's image-level measurements, such as image quality, thresholds and object counts
 - source file paths or URLs
 - channel-specific source references
 

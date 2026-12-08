@@ -409,7 +409,7 @@ def read_cellprofiler_csv(
     An object FilterObjects relabels has no ``Parent_`` column, so it is linked by number to the objects the filter kept, as their compartment.
     Without the pipeline, only RelateObjects' columns and the cell, cytoplasm and nucleus compartments with equal counts are read by name.
     A table with a link nothing explains is left out, with one warning naming the link and the `relations` that reads it as the tables suggest.
-    ``uns["mantispy"]["image_table"]`` holds the image quality measurements, the object counts and the ``FileName_``, ``PathName_`` and ``URL_`` columns of every image, so the objects' ``obs`` does not repeat the file names.
+    ``uns["mantispy"]["image_table"]``, one table the object tables share, holds every numeric measurement of each image, such as its quality, thresholds and object counts, and its ``FileName_``, ``PathName_`` and ``URL_`` columns, so the objects' ``obs`` does not repeat the file names.
     The image metadata is in ``obs`` as ``Metadata_<name>``, including the ``Image_Metadata_<name>`` of an earlier run that LoadData read back.
     A table that holds only locations, as an imported mask gives, has no feature and keeps its locations in ``obs``.
     A copy that only carries a link, such as the objects ResizeObjects writes or the children RelateObjects saves, is not returned; the link to it stays in ``obs`` and ``links`` of the tables that have one.
