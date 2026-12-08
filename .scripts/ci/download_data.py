@@ -55,6 +55,8 @@ def main(args: argparse.Namespace) -> None:
         "jump_plate": mt.ds.jump_plate,
         "jump_export": mt.ds.jump_export,
         "cp_beginner_export": mt.ds.cp_beginner_export,
+        # cp_advanced_export is left out: it is 1 GB, and the notebook that reads it is not executed in CI.
+        "cp_translocation_export": mt.ds.cp_translocation_export,
         "jump_lite": jump_lite_all,
         "oasis_pilot": mt.ds.oasis_pilot,
         "jump_crispr": mt.ds.jump_crispr,

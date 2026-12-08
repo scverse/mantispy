@@ -4634,6 +4634,26 @@ datasets:
         url: https://exampledata.scverse.org/mantispy/cp_beginner_export/MyExpt_NucleoliChildObjects.csv
         sha256: c6e62ad7302a3cc45fab8311f0dc8c8d2c84f5f8e3437db1a8736a4fb029eb48
 
+  cp_advanced_export:
+    type: mantispy
+    doc_header: The ExportToDatabase SQLite file of CellProfiler's Advanced Segmentation tutorial.
+    # Run from the tutorial's final pipeline and images (CellProfiler/tutorials, BSD-3; images BBBC022, CC0).
+    # Local paths were removed before hosting. About 1 GB, so CI does not cache it.
+    files:
+      - name: cp_advanced_export/BBBC022.db
+        url: https://exampledata.scverse.org/mantispy/cp_advanced_export/BBBC022.db
+        sha256: 68b6449b3730b28d7084dfc0fac3df63fdd9ee652efe761010867fe7597c7a75
+
+  cp_translocation_export:
+    type: mantispy
+    doc_header: The ExportToDatabase SQLite file of CellProfiler's Translocation tutorial.
+    # Run from the tutorial's final pipeline and images (CellProfiler/tutorials, BSD-3; images BBBC013 by Ilya Ravkin, CC BY 3.0).
+    # Local paths were removed before hosting.
+    files:
+      - name: cp_translocation_export/DefaultDB.db
+        url: https://exampledata.scverse.org/mantispy/cp_translocation_export/DefaultDB.db
+        sha256: d17789fc03cbf44668d1c28335e552cc4f4656100c20655aec9bd1a4b8ceffc4
+
   jump_plate:
     type: mantispy
     doc_header: The images, segmentations and load_data of one well of BR00121438, for io.read_cellprofiler_gallery.

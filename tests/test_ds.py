@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -146,6 +148,37 @@ def test_cp_beginner_export_holds_nucleoli_to_roll_up() -> None:
         text = path.read_text()
         encoded = [base64.b64decode(m) for m in re.findall(r"[A-Za-z0-9+/]{200,}={0,2}", text)]
         assert not local.search(text + "".join(blob.decode("latin1") for blob in encoded)), path.name
+
+
+@pytest.mark.network
+@pytest.mark.slow
+def test_cp_translocation_export_reads_one_row_per_cell() -> None:
+    """The tutorial's database keeps every object in one table; it is rehosted, so no path of the machine that ran it may be in it."""
+    import re
+
+    path = mt.ds.cp_translocation_export()
+    cells = mt.io.read_cellprofiler(path)
+    assert cells.shape == (4860, 52)
+    assert not re.search(rb"/lustre|/ictstr01|/home/|/Users/", path.read_bytes())
+
+
+def test_cp_advanced_export_returns_the_database_it_fetches(tmp_path, monkeypatch) -> None:
+    """The export is a gigabyte, so the test checks what the loader asks for instead of downloading it."""
+    from mantispy.ds import _datasets
+
+    requested = []
+
+    def fetch(entry, cache_dir, base_url, select=None):
+        requested.append(entry)
+        return [Path(cache_dir) / file.name for file in entry.files]
+
+    monkeypatch.setattr(_datasets, "fetch", fetch)
+    path = mt.ds.cp_advanced_export(cache_dir=tmp_path)
+    (entry,) = requested
+    assert path == tmp_path / "cp_advanced_export" / "BBBC022.db"
+    assert [file.url for file in entry.files] == [
+        "https://exampledata.scverse.org/mantispy/cp_advanced_export/BBBC022.db"
+    ]
 
 
 @pytest.mark.network
