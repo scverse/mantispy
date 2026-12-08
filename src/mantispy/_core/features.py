@@ -105,6 +105,9 @@ PLAIN_FEATURE_GROUPS = frozenset(
 #: RelateObjects' per-parent mean of a child column: ``<Parent>_Mean_<Child>_<column>``.
 _PER_PARENT_MEAN = "Mean"
 
+#: ExportToSpreadsheet's per-image statistics of an object column: ``Image_Median_Cells_AreaShape_Area``.
+_PER_IMAGE_STATISTICS = frozenset({"Mean", "Median", "StDev"})
+
 _KNOWN_GROUPS = NON_FEATURE_GROUPS | CHANNEL_BEARING_GROUPS | PLAIN_FEATURE_GROUPS | {_PER_PARENT_MEAN}
 
 #: Adapted from scverse/cell-painting-io (MIT).
@@ -246,12 +249,20 @@ def _object_specs(names: Sequence[str]) -> list[list[str]]:
     """The object names holding an underscore (``Foci_NonCellEdge``), split into token runs, longest first.
 
     Every CellProfiler object table carries ``Number_Object_Number``, so prefixed with its object it names the object whole.
-    A prefix holding a feature group is a per-parent mean of that column (``Nuclei_Mean_Nucleoli``), not an object.
+    A prefix holding a feature group is a per-parent mean of that column (``Nuclei_Mean_Nucleoli``), not an object, and one led by a per-image statistic (``Image_Median_Cells``) is a statistic of the image.
     """
     suffix = "_Number_Object_Number"
     prefixes = {str(name).removesuffix(suffix) for name in names if str(name).endswith(suffix)}
     objects = [tokens for tokens in (prefix.split("_") for prefix in prefixes) if len(tokens) > 1]
-    return sorted((tokens for tokens in objects if not _KNOWN_GROUPS & set(tokens)), key=len, reverse=True)
+    return sorted(
+        (
+            tokens
+            for tokens in objects
+            if not _KNOWN_GROUPS & set(tokens) and tokens[1 if tokens[0] == "Image" else 0] not in _PER_IMAGE_STATISTICS
+        ),
+        key=len,
+        reverse=True,
+    )
 
 
 def _split_object(tokens: list[str], objects: Sequence[list[str]] = ()) -> tuple[str | None, str, list[str]]:

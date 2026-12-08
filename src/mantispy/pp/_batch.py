@@ -404,7 +404,10 @@ def detect_plate_position(
         record(key, n_controls, float(np.median(cv_r2[scored])), float((cv_r2[scored] > 0).mean()), "")
 
     if keys.size and not placed:
-        well_positions(wells)  # no plate has a position to score, so raise naming the wells
+        raise ValueError(
+            f"the wells {unplaced_wells(wells)[:5]} name no plate row and column, so they have no plate position "
+            "and no plate can be scored. Map them onto plate wells such as 'A01' in obs['Metadata_Well'] first."
+        )
     adata.uns.setdefault("mantispy", {})[key_added] = pd.DataFrame(table)
     return None
 
