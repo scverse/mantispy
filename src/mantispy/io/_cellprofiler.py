@@ -496,7 +496,7 @@ def read_cellprofiler(
 
     Returns:
         An object-resolution :class:`~anndata.AnnData` with `root`'s centroid as ``Metadata_Center_X``/``Metadata_Center_Y``, the number of each joined object as ``Metadata_<Object>ObjectNumber``, the image table under ``uns["mantispy"]["image_table"]`` and this call's parameters.
-        CellProfiler's bookkeeping stays in the per-object tables and out of ``obs``: where in a file each image sat (``Metadata_FileLocation``, ``Metadata_Frame``, ``Metadata_Series``, ``Metadata_ChannelNumber``) and each object's own child counts, number, parent links and Z centroid.
+        CellProfiler's other columns that are no measurement, such as locations, child counts and parent links, stay in the per-object tables.
 
     Raises:
         FileNotFoundError: `path` is not a CellProfiler export.
@@ -516,7 +516,7 @@ def read_cellprofiler(
     )
     if list(tables) == ["Image"]:
         adata = tables["Image"]
-        adata.obs = profile_obs(as_frame(adata.obs), "Image")
+        adata.obs = profile_obs(as_frame(adata.obs))
     else:
         adata = combine(tables, root, func=func, strict=strict)
     if not adata.n_vars:
