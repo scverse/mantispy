@@ -433,13 +433,13 @@ def test_each_single_mutation_is_rejected(adata, mutate, message):
     assert any(message in error for error in report.errors), report.errors
 
 
-@pytest.mark.parametrize(("well", "warned"), [("Well1", False), ("A1O", True), ("nope", True)])
-def test_a_well_without_row_and_column_warns_unless_named_by_number(adata, well, warned):
-    """PERISCOPE's Well1 has no plate position by design and is valid; a typo such as A1O is valid but warned about."""
+@pytest.mark.parametrize(("well", "valid"), [("Well1", True), ("A1O", False), ("nope", False)])
+def test_a_well_without_row_and_column_is_an_error_unless_named_by_number(adata, well, valid):
+    """PERISCOPE's Well1 has no plate position by design and is valid; a typo such as A1O is not."""
     _set_wells(["A01", "A01", well, "A02"])(adata)
     report = validate(adata)
-    assert report.ok, report.errors
-    assert any(well in warning for warning in report.warnings) == warned, report.warnings
+    assert report.ok == valid, report.errors
+    assert any(well in error for error in report.errors) != valid, report.errors
 
 
 @pytest.mark.parametrize("column", ["Metadata_Plate", "Metadata_Well"])
