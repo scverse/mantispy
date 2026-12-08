@@ -34,7 +34,7 @@ def aggregate_objects(
         relations: Link kinds that override the recorded ones, by child and then by parent, for example ``{"Nucleoli": {"Nuclei": "aggregate"}}``.
 
     Returns:
-        An object-resolution :class:`~anndata.AnnData` with the root's features, those of the joined objects, and per child the column ``<Child>_count`` and ``<Child>_<column>_<stat>`` for each of its features and statistics.
+        An object-resolution :class:`~anndata.AnnData` with the root's features, those of the joined objects, and per child the column ``<Child>_<column>_<stat>`` for each of its features and statistics, plus ``<Child>_count`` when `func` includes ``"count"``.
         ``var`` keeps the parsed annotation of the child's column and adds ``aggregation``, the statistic, and ``parent``, the root.
         With ``"mean"``, CellProfiler's own ``<Parent>_Mean_<Child>_`` columns are left out for each child rolled up here.
         ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out.
