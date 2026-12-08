@@ -16,7 +16,17 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from mantispy._core._objects import KEYS, prefix_columns
+from mantispy._core._objects import (
+    KEYS,
+    Omissions,
+    carriers,
+    classify,
+    combine,
+    prefix_columns,
+    profile_obs,
+    statistics,
+    unexplained_message,
+)
 from mantispy._core.features import CHANNEL_BEARING_GROUPS, parse_feature_names
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
@@ -24,9 +34,7 @@ from mantispy._core.plate import normalize_wells
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import make_image_id
 from mantispy.io._cp_export import SQLITE_SUFFIXES, RawExport, export_prefix, extract_csv, extract_sqlite
-from mantispy.io._cp_links import Omissions, carriers, classify, unexplained_message
 from mantispy.io._profiles import _index, from_dataframe
-from mantispy.tl._aggregate_objects import combine, profile_obs, statistics
 
 #: The columns that say where each image was loaded from; they belong to the image table, not to the objects.
 FILE_PREFIXES = ("FileName_", "PathName_", "URL_")
