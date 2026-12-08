@@ -62,7 +62,7 @@ def _obsm_source(adata: AnnData, use_rep: str, layer: str | None) -> Any:
         raise ValueError(f"use_rep={use_rep!r} and layer={layer!r} are mutually exclusive; pass only one")
     if use_rep not in adata.obsm:
         raise ValueError(f"no obsm {use_rep!r}; have {sorted(adata.obsm)}")
-    matrix = adata.obsm[use_rep]
+    matrix: Any = adata.obsm[use_rep]
     # A lazy representation stays lazy, so a grouped read takes only the rows it needs.
     if not _reads_from_disk(matrix):
         matrix = np.asarray(matrix)
