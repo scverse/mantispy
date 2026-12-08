@@ -59,7 +59,7 @@ class RawExport:
         objects: One table per object, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
         pipeline: The pipeline text the export stores, or ``None``.
         renamed_image_number: Whether an imported ``Metadata_ImageNumber`` was renamed.
-        headers: Every column name of the image table (under ``"Image"``) and of each object table, when the tables hold only the key columns.
+        headers: Every column name of each object table, and of an ExportToSpreadsheet image table under ``"Image"``.
     """
 
     image: pd.DataFrame
@@ -106,12 +106,10 @@ def _read_table(path: Path, keep: Callable[[str], bool] | None = None) -> pd.Dat
     Raises:
         ValueError: Two columns of the same name hold different values.
     """
-    delimiter = _DELIMITERS[path.suffix]
-    header = _header(path)
     if keep is not None:
-        columns = list(dict.fromkeys(c for c in header if keep(c)))
-        return pd.read_csv(path, sep=delimiter, encoding=_ENCODING, usecols=columns)
-    frame = pd.read_csv(path, sep=delimiter, encoding=_ENCODING)
+        return pd.read_csv(path, sep=_DELIMITERS[path.suffix], encoding=_ENCODING, usecols=keep)
+    header = _header(path)
+    frame = pd.read_csv(path, sep=_DELIMITERS[path.suffix], encoding=_ENCODING)
     if len(header) == frame.shape[1]:
         frame.columns = pd.Index(header)
     for name in frame.columns[frame.columns.duplicated()].unique():
@@ -137,17 +135,15 @@ def _split_combined(
     with path.open(newline="", encoding=_ENCODING) as handle:
         reader = csv.reader(handle, delimiter=delimiter)
         groups, names = next(reader), next(reader)
-    headers = {obj: [n for g, n in zip(groups, names, strict=True) if g == obj] for obj in dict.fromkeys(groups)}
     read = [i for i, name in enumerate(names) if keep is None or keep(name) or groups[i] == "Image"]
     try:
         body = pd.read_csv(path, sep=delimiter, header=None, skiprows=2, encoding=_ENCODING, usecols=read)
     except pd.errors.EmptyDataError:
         body = pd.DataFrame(columns=read)
     image_number = body[groups.index("Image")]
-    tables = {}
-    for obj in dict.fromkeys(groups):
-        if obj == "Image":
-            continue
+    tables, headers = {}, {}
+    for obj in dict.fromkeys(group for group in groups if group != "Image"):
+        headers[obj] = [name for group, name in zip(groups, names, strict=True) if group == obj]
         positions = [i for i, group in enumerate(groups) if group == obj and i in body.columns]
         frame = body[positions].set_axis([names[i] for i in positions], axis=1)
         frame = frame.loc[frame["Number_Object_Number"].notna()]
@@ -189,7 +185,7 @@ def extract_csv(
     Args:
         directory: The directory.
         files: Object tables under custom file names, by object name, relative to `directory`.
-        keep: Read only the columns it accepts, and every column name into ``headers``.
+        keep: Read only the columns it accepts.
 
     Raises:
         FileNotFoundError: `directory` holds no ``Image.csv`` or ``Image.txt``, or a file of `files` does not exist.
@@ -201,7 +197,7 @@ def extract_csv(
     suffix = ".csv" if (directory / f"{prefix}Image.csv").is_file() else ".txt"
     image_path = directory / f"{prefix}Image{suffix}"
     image, renamed = _imported_image_number(_read_table(image_path, keep))
-    headers = {"Image": _header(image_path)} if keep is not None else {}
+    headers = {"Image": _header(image_path)}
     names = _object_names(image)
     paths = {name: directory / f"{prefix}{name}{suffix}" for name in names}
     given = {name: directory / path for name, path in (files or {}).items()}
@@ -216,12 +212,10 @@ def extract_csv(
         if first == "Image":
             split, split_headers = _split_combined(path, _DELIMITERS[path.suffix], keep)
             objects |= split
-            headers |= {name: names for name, names in split_headers.items() if keep is not None and name in split}
+            headers |= split_headers
     for name, path in paths.items():
         if name not in objects and path.is_file():
-            objects[name] = _read_table(path, keep)
-            if keep is not None:
-                headers[name] = _header(path)
+            objects[name], headers[name] = _read_table(path, keep), _header(path)
     for name in list(objects):
         objects[name], hit = _imported_image_number(objects[name])
         renamed |= hit
@@ -376,7 +370,7 @@ def extract_sqlite(path: Path, keep: Callable[[str], bool] | None = None) -> Raw
 
     The run may have written one table per object, one ``Per_Object`` table holding every object aligned by object number, or both with ``Per_Object`` as a view.
     The view inner-joins the objects on their number and loses the objects other objects have no partner for, so it is not read.
-    With `keep`, only the columns whose name, without the object's, it accepts are read, and every column name into ``headers``.
+    With `keep`, only the columns whose name, without the object's, it accepts are read.
 
     Raises:
         FileNotFoundError: The database holds no ``Per_Image`` table.
@@ -436,13 +430,9 @@ def extract_sqlite(path: Path, keep: Callable[[str], bool] | None = None) -> Raw
         frame = _with_object_number(_strip(frame, name))
         objects[name], hit = _imported_image_number(_integers(frame))
         renamed |= hit
-    headers: dict[str, list[str]] = {}
-    if keep is not None:
-        combined = declared.pop("Object", [])
-        declared |= {
-            name: [c for c in combined if c.startswith(f"{name}_")] for name in objects if name not in declared
-        }
-        headers = {name: [c.removeprefix(f"{name}_") for c in columns] for name, columns in declared.items()}
+    combined = declared.pop("Object", [])
+    declared |= {name: [c for c in combined if c.startswith(f"{name}_")] for name in objects if name not in declared}
+    headers = {name: [c.removeprefix(f"{name}_") for c in columns] for name, columns in declared.items()}
     return RawExport(image, objects, pipeline, renamed, headers)
 
 

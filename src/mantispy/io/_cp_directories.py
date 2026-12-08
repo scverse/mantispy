@@ -184,8 +184,6 @@ def read_directories(
                 parts.append(part)
                 sources.append(label)
         findings.finish()
-        findings.raise_errors()
-        findings.log()
         omissions.log()
         unmatched.log()
         if not parts and not image_only:

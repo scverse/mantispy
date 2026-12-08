@@ -59,8 +59,7 @@ def aggregate_objects(
     # The links are checked first, so that one error lists every problem.
     findings = Findings(root)
     findings.add(check_tables(objects, root=root, relations=relations))
-    findings.raise_errors()
-    findings.log()
+    findings.finish()
     adata = combine(dict(objects), root, func=stats, relations=relations, score=score)
     record_params(
         adata, "aggregate_objects", {"root": root, "func": list(stats), "relations": relations, "score": score}
