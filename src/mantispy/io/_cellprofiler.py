@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
+from mantispy._core._objects import KEYS, prefix_columns
 from mantispy._core.features import CHANNEL_BEARING_GROUPS, parse_feature_names
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
@@ -27,7 +28,6 @@ from mantispy.io._cp_links import Omissions, carriers, classify, unexplained_mes
 from mantispy.io._profiles import _index, from_dataframe
 from mantispy.tl._aggregate_objects import combine, profile_obs, statistics
 
-_KEYS = ("ImageNumber", "ObjectNumber")
 #: The columns that say where each image was loaded from; they belong to the image table, not to the objects.
 FILE_PREFIXES = ("FileName_", "PathName_", "URL_")
 
@@ -75,12 +75,6 @@ def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[st
     whole = {name for name in names if any(f"_{name}_" in f"{feature}_" for feature in features)}
     stripped = {name.removeprefix("Orig").removeprefix("Illum") for name in names - whole}
     return sorted(whole | {name for name in stripped if not name.endswith("Outlines")})
-
-
-def _prefix(frame: pd.DataFrame, obj: str) -> pd.DataFrame:
-    """Prefix an object's columns with its name, leaving the join keys and metadata alone."""
-    keep = (f"{obj}_", "Metadata_")
-    return frame.rename(columns={c: c if c in _KEYS or c.startswith(keep) else f"{obj}_{c}" for c in frame.columns})
 
 
 def _imported_image_columns(image: pd.DataFrame) -> pd.DataFrame:
@@ -160,7 +154,7 @@ def _table(
                 break
     # Added in one concat: inserting one column at a time into a wide table trips pandas' fragmentation warning.
     frame = pd.concat([frame, pd.DataFrame(added, index=frame.index)], axis=1)
-    frame = frame.rename(columns={key: f"Metadata_{key}" for key in _KEYS})
+    frame = frame.rename(columns={key: f"Metadata_{key}" for key in KEYS})
     numeric = frame.select_dtypes("number").columns
     identity = [c for c in numeric if c.startswith(f"{obj}_Barcode_")]
     # A table of locations only, as an imported mask gives, keeps them in obs and has no feature.
@@ -230,7 +224,7 @@ def _finish(
     if unexported:
         log.info("left out the links to objects that have no table: %s", unexported)
 
-    prefixed = {name: _prefix(frame, name) for name, frame in tables.items()}
+    prefixed = {name: prefix_columns(frame, name) for name, frame in tables.items()}
     columns = [c for frame in prefixed.values() for c in frame.columns]
     vocabulary = list(channels) if channels is not None else (infer_channels(image, columns) or None)
     measured = {
@@ -283,7 +277,8 @@ def _kind(path: Path) -> str:
         return "sqlite"
     if path.suffix == ".zarr" or (path / "tables").is_dir() or (path / "images").is_dir():
         raise NotImplementedError(
-            f"{path} looks like an ExportToSpatialData store or a Cell Painting Gallery plate; read it with mt.io.read_plate"
+            f"{path} looks like an ExportToSpatialData store or a Cell Painting Gallery plate; read it with "
+            "mt.io.read_cellprofiler_spatialdata or mt.io.read_cellprofiler_gallery"
         )
     found = sorted(p.name for p in path.iterdir())[:10] if path.is_dir() else []
     raise FileNotFoundError(
@@ -422,7 +417,7 @@ def _image_only(raw: RawExport, channels: Sequence[str] | None, sentinels: float
     metadata = _image_metadata(image)
     ids = make_image_id(metadata.rename(columns={"ImageNumber": "Metadata_ImageNumber"}))
     dropped = [c for c in image.columns if _is_file_column(c) or (c in metadata and c != "ImageNumber")]
-    frame = _prefix(image.drop(columns=dropped), "Image")
+    frame = prefix_columns(image.drop(columns=dropped), "Image")
     identity = metadata.drop(columns="ImageNumber").assign(Metadata_ImageID=ids)
     frame = pd.concat([frame, identity], axis=1).rename(columns={"ImageNumber": "Metadata_ImageNumber"})
     numeric = [c for c in frame.select_dtypes("number").columns if not c.startswith("Metadata_")]
@@ -500,7 +495,7 @@ def read_cellprofiler(
 
     Raises:
         FileNotFoundError: `path` is not a CellProfiler export.
-        NotImplementedError: `path` is an ExportToSpatialData store or a Cell Painting Gallery plate, which :func:`~mantispy.io.read_plate` reads.
+        NotImplementedError: `path` is an ExportToSpatialData store or a Cell Painting Gallery plate, which :func:`~mantispy.io.read_cellprofiler_spatialdata` and :func:`~mantispy.io.read_cellprofiler_gallery` read.
         ValueError: There is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, or `aggregate` names an unknown statistic.
 
     Examples:

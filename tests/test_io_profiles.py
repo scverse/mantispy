@@ -328,6 +328,18 @@ def test_platemap_wells_that_match_nothing_are_reported(tmp_path, capsys):
     assert "3 of 4" in capsys.readouterr().err
 
 
+def test_platemap_plates_match_whatever_their_case(tmp_path):
+    """Wells matched whatever their case and plates did not, so a platemap spelling the plate p1 matched no row."""
+    path = tmp_path / "profiles.csv"
+    _frame().to_csv(path, index=False)
+    platemap = pd.DataFrame({"Metadata_Plate": [" p1"], "Metadata_Well": ["a01"], "Metadata_Perturbation": ["DMSO"]})
+
+    adata = mt.io.read_profiles(path, channels=["DNA"], platemap=platemap)
+
+    assert adata.obs["Metadata_Perturbation"].tolist()[0] == "DMSO"
+    assert adata.obs["Metadata_Plate"].tolist()[0] == "P1"
+
+
 def test_index_columns_name_the_observations(tmp_path):
     path = tmp_path / "profile.csv"
     _frame().to_csv(path, index=False)
