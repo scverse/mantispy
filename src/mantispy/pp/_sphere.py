@@ -456,7 +456,10 @@ def _fit_tvn(
     values = (controls - centre) / scale
     solver = pca_solver(values.shape[0], values.shape[1], svd_solver, fallback="auto")
     rotation = PCA(svd_solver=solver).fit(values)
-    values = rotation.transform(values)
+    # A component the controls do not span holds rounding alone, and per-batch scaling would divide treated rows by it.
+    variance = rotation.explained_variance_
+    width = int((variance > variance[0] * max(values.shape) * np.finfo(np.float64).eps).sum())
+    values = rotation.transform(values)[:, :width]
 
     # The two passes cannot be merged: the target below is taken from every control row after the first pass rewrote them.
     order, offsets = group_offsets(batches, len(keys))
@@ -489,12 +492,12 @@ def _fit_tvn(
     whiten = [_symmetric_power(_regularized_covariance(values[rows], epsilon), -0.5) for rows in members]
 
     def align(batch: int, block: np.ndarray) -> np.ndarray:
-        aligned = rotation.transform((block.astype(np.float64) - centre) / scale)
+        aligned = rotation.transform((block.astype(np.float64) - centre) / scale)[:, :width]
         batch_centre, batch_scale = rescale[batch]
         aligned = (aligned - batch_centre) / batch_scale
         return aligned @ whiten[batch] @ target
 
-    return align, int(rotation.n_components_)
+    return align, width
 
 
 @inplace_or_copy()
@@ -539,8 +542,8 @@ def tvn(
             Reachable by passing ``epsilon=0``.
 
     Notes:
-        The rotation is fitted on the controls, so it keeps ``min(n_controls, n_features)`` components.
-        With fewer controls than features the result is narrower than the input, which is why this writes ``obsm`` and never ``X``: ``var`` would no longer describe the columns.
+        The rotation is fitted on the controls, so it keeps only the components they span, at most ``min(n_controls - 1, n_features)``.
+        With no more controls than features the result is narrower than the input, which is why this writes ``obsm`` and never ``X``: ``var`` would no longer describe the columns.
 
         Batch correction methods disagree with each other often enough that one metric is not evidence.
         Compare this with :func:`~mantispy.pp.harmony` on the same object using :func:`~mantispy.metrics.evaluate_integration`, and on a screen with annotated perturbations also :func:`~mantispy.metrics.known_relationships`, which is the measure :cite:t:`Celik_2024` selects it by.
@@ -552,7 +555,7 @@ def tvn(
         With ``use_rep=None`` on a lazy ``X``, only the control rows are read to fit, and the result stays lazy.
 
         What it needs is controls, per batch and not in total, because the covariance it whitens each batch by is estimated from that batch's controls alone.
-        A batch with fewer controls than the rotation has components cannot span the space, and the warning that says so is the sign to reduce to fewer components or to pool smaller batches together.
+        A batch with no more controls than the rotation has components cannot span the space, and the warning that says so is the sign to reduce to fewer components or to pool smaller batches together.
     """
     # Checked before the rotation, which is the expensive part, so a mistyped column costs nothing.
     if batch_key not in adata.obs:
