@@ -13,12 +13,11 @@ from anndata import AnnData
 
 from mantispy._core._numba import MEAN, MEDIAN, STD, group_counts, grouped_stat
 from mantispy._core._reduce import get_matrix
-from mantispy._core.features import _TEXT_COLUMNS, annotation
+from mantispy._core.features import _TEXT_COLUMNS, IDENTITY_GROUPS, annotation
 from mantispy._core.frames import as_frame, categorize_metadata
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import stamp
-from mantispy.io._cellprofiler import IDENTITY_GROUPS
-from mantispy.io._cp_links import ChannelFilter, Omissions, carriers, link_edges
+from mantispy.io._cp_links import ChannelFilter, Omissions, carriers, check_relations, link_edges
 
 #: The statistics a child's features are rolled into its root with; ``count`` is the number of children.
 STATISTICS = ("count", "mean", "median", "std")
@@ -27,8 +26,10 @@ _KERNELS = {"mean": MEAN, "median": MEDIAN, "std": STD}
 
 #: NamesAndTypes' record of where in a file each image sat, which the per-object tables keep and a profile does not.
 _FILE_BOOKKEEPING = ("Metadata_ChannelNumber", "Metadata_FileLocation", "Metadata_Frame", "Metadata_Series")
-#: CellProfiler's own counts, numbers and links of an object, which the per-object tables keep and a profile does not.
-_OBJECT_BOOKKEEPING = re.compile(r"_(Children_.+_Count|Location_Center_Z|Number_Object_Number|Parent_.+)$")
+#: CellProfiler's own counts, numbers and links of an object, its neighbours' numbers and its per-parent means of them, which the per-object tables keep and a profile does not.
+_OBJECT_BOOKKEEPING = re.compile(
+    r"_(Children_.+_Count|Location_Center_Z|Number_Object_Number|Parent_.+|Neighbors_\w*ObjectNumber\w*)$|_Mean_"
+)
 
 
 def profile_obs(obs: pd.DataFrame, root: str) -> pd.DataFrame:
@@ -36,7 +37,8 @@ def profile_obs(obs: pd.DataFrame, root: str) -> pd.DataFrame:
 
     The identity the schema asks for (image and object numbers, plate, well, site, centroid, the numbers of joined objects) stays.
     """
-    duplicates = {f"{root}_Location_Center_X", f"{root}_Location_Center_Y"} if "Metadata_Center_X" in obs else set()
+    centroid = [f"{root}_{group}_Center_{axis}" for group in ("Location", "AreaShape") for axis in "XY"]
+    duplicates = set(centroid) if "Metadata_Center_X" in obs else set()
     return obs.drop(
         columns=[
             column
@@ -61,7 +63,7 @@ def statistics(func: str | Sequence[str]) -> tuple[str, ...]:
 
 
 def aggregate_objects(
-    objects: Mapping[str, AnnData] | Any,
+    objects: Mapping[str, AnnData],
     root: str = "Cells",
     func: str | Sequence[str] = STATISTICS,
     relations: Mapping[str, Mapping[str, str]] | None = None,
@@ -82,7 +84,7 @@ def aggregate_objects(
     Missing values are not counted, and a tie goes to the smallest value.
 
     Args:
-        objects: The per-object tables, keyed by object name, or a SpatialData holding them as its tables.
+        objects: The per-object tables, keyed by object name.
         root: The object one row of the result is.
         func: The statistics to take, from ``"count"``, ``"mean"``, ``"median"`` and ``"std"``.
         relations: Link kinds that override the recorded ones, by child and then by parent, for example ``{"Nucleoli": {"Nuclei": "aggregate"}}``.
@@ -91,25 +93,25 @@ def aggregate_objects(
     Returns:
         An object-resolution :class:`~anndata.AnnData` with the root's features, those of the joined objects, and per child the column ``<Child>_count`` and ``<Child>_<column>_<stat>`` for each of its features and statistics.
         ``var`` keeps the parsed annotation of the child's column and adds ``aggregation``, the statistic, and ``parent``, the root.
-        CellProfiler's own ``<Parent>_Mean_<Child>_`` columns are left out for each child rolled up here.
-        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out, and per summarised column ``<column>_majority`` (the most common value, as text), ``<column>_fraction`` (the share of the root's children that hold it), ``<column>_n_distinct`` (the number of distinct values, 0 without a child) and ``<column>_tie`` (whether another value is as common, missing without a child).
+        With ``"mean"``, CellProfiler's own ``<Parent>_Mean_<Child>_`` columns are left out for each child rolled up here.
+        ``obs`` is the root's, with the number of each joined object as ``Metadata_<Object>ObjectNumber`` and without the bookkeeping :func:`~mantispy.io.read_cellprofiler` leaves out.
+        Per summarised column it adds ``<column>_majority``, the most common value as text, and ``<column>_fraction``, the share of the root's children that hold it.
+        ``<column>_n_distinct`` counts the distinct values, 0 without a child, and ``<column>_tie`` says whether another value is as common, missing without a child.
         With `score`, ``<column>_majority_score`` holds its mean over the children that hold the most common value.
 
     Raises:
         KeyError: `score` is not a column of a child rolled into `root`.
-        ValueError: There is no table for `root`, `func` names an unknown statistic, a compartment is not one to one with its parent, a child links to an object number its parent table lacks, or two result columns share a name.
+        ValueError: There is no table for `root`, `func` names an unknown statistic, `relations` names an unknown kind, a compartment is not one to one with its parent, a child links to an object number its parent table lacks, or two result columns share a name.
 
     Examples:
         >>> import mantispy as mt
         >>> objects = mt.io.read_cellprofiler_csv("analysis/")  # doctest: +SKIP
         >>> cells = mt.tl.aggregate_objects(objects, root="Cells", func=("count", "mean"))  # doctest: +SKIP
     """
-    tables = dict(objects.tables) if hasattr(objects, "tables") else dict(objects)
-    adata = combine(tables, root, func=statistics(func), relations=relations, score=score)
+    stats = statistics(func)
+    adata = combine(dict(objects), root, func=stats, relations=relations, score=score)
     record_params(
-        adata,
-        "aggregate_objects",
-        {"root": root, "func": list(statistics(func)), "relations": relations, "score": score},
+        adata, "aggregate_objects", {"root": root, "func": list(stats), "relations": relations, "score": score}
     )
     return adata
 
@@ -125,18 +127,28 @@ def _take(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
     return np.where(rows >= 0, values[np.clip(rows, 0, None)] if len(values) else -1, -1)
 
 
+def _check_one_to_one(up: np.ndarray, child: str, parent: str) -> None:
+    """Refuse a link of `child` to `parent` that is not one to one, `up` giving the parent row of each child row.
+
+    Raises:
+        ValueError: A parent has more than one child.
+    """
+    _, counts = np.unique(up[up >= 0], return_counts=True)
+    if (several := int((counts > 1).sum())) > 0:
+        raise ValueError(
+            f"{child} is linked to {parent} one to one, but {several} {parent} object(s) have more than one {child}. "
+            f"Pass relations={{{child!r}: {{{parent!r}: 'aggregate'}}}} to summarise them instead."
+        )
+
+
 def _unique_children(up: np.ndarray, n_parents: int, child: str, parent: str) -> np.ndarray:
     """For each parent row, the one child row that links to it, or -1.
 
     Raises:
         ValueError: A parent has more than one such child.
     """
+    _check_one_to_one(up, child, parent)
     linked = up >= 0
-    if (several := pd.Series(up[linked]).duplicated().sum()) > 0:
-        raise ValueError(
-            f"{child} is linked to {parent} one to one, but {several} {parent} object(s) have more than one {child}. "
-            f"Pass relations={{{child!r}: {{{parent!r}: 'aggregate'}}}} to summarise them instead."
-        )
     children = np.full(n_parents, -1)
     children[up[linked]] = np.flatnonzero(linked)
     return children
@@ -144,10 +156,10 @@ def _unique_children(up: np.ndarray, n_parents: int, child: str, parent: str) ->
 
 def _resolve(
     tables: Mapping[str, AnnData], root: str, edges: Sequence[tuple[str, str, str]]
-) -> dict[str, tuple[str, np.ndarray, bool]]:
+) -> dict[str, tuple[str, np.ndarray, bool, bool]]:
     """How each object reaches `root` along the links.
 
-    ``("join", rows, one_to_one)`` gives each root row its row of the object (or -1); ``("aggregate", rows, False)`` gives each row of the object its root row (or -1).
+    ``("join", rows, one_to_one, compartment)`` gives each root row its row of the object (or -1), with whether no root row shares that row and whether every link on the way is a compartment; ``("aggregate", rows, False, False)`` gives each row of the object its root row (or -1).
     """
     keys = {
         name: pd.MultiIndex.from_arrays(
@@ -169,41 +181,46 @@ def _resolve(
             raise ValueError(f"{missing} {child} object(s) link to a {parent} object number that is not in its table")
         return rows
 
-    state: dict[str, tuple[str, np.ndarray, bool]] = {root: ("join", np.arange(tables[root].n_obs), True)}
+    state = {root: ("join", np.arange(tables[root].n_obs), True, True)}
     queue = [root]
     while queue:
         current = queue.pop(0)
-        how, rows, one_to_one = state[current]
+        how, rows, one_to_one, compartment = state[current]
         n_current = tables[current].n_obs
         for child, parent, kind in edges:
             if parent == current and child not in state:
                 up = parents(child, current)
                 if how == "aggregate":
-                    state[child] = ("aggregate", _take(rows, up), False)
+                    state[child] = ("aggregate", _take(rows, up), False, False)
                 elif kind != "aggregate":
-                    state[child] = ("join", _take(_unique_children(up, n_current, child, current), rows), one_to_one)
+                    children = _take(_unique_children(up, n_current, child, current), rows)
+                    state[child] = ("join", children, one_to_one, compartment and kind == "compartment")
                 elif one_to_one:
                     inverse = np.full(n_current, -1)
                     inverse[rows[rows >= 0]] = np.flatnonzero(rows >= 0)
-                    state[child] = ("aggregate", _take(inverse, up), False)
+                    state[child] = ("aggregate", _take(inverse, up), False, False)
                 else:
                     continue
                 queue.append(child)
             elif child == current and parent not in state:
                 up = parents(current, parent)
                 if how == "join":
-                    state[parent] = ("join", _take(up, rows), one_to_one and kind != "aggregate")
+                    if kind != "aggregate":
+                        _check_one_to_one(up, current, parent)
+                    joined = _take(up, rows)
+                    state[parent] = (
+                        "join",
+                        joined,
+                        one_to_one and kind != "aggregate",
+                        compartment and kind == "compartment",
+                    )
                 elif kind != "aggregate":
                     unique = _unique_children(up, tables[parent].n_obs, current, parent)
-                    state[parent] = ("aggregate", _take(rows, unique), False)
+                    state[parent] = ("aggregate", _take(rows, unique), False, False)
                 else:
                     continue
                 queue.append(parent)
     return state
-
-
-def _matrix(adata: AnnData) -> np.ndarray:
-    return get_matrix(adata)
 
 
 def _gather(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
@@ -300,6 +317,17 @@ def _majority(
     return result
 
 
+def replaced_means(var: pd.DataFrame, stats: Sequence[str]) -> np.ndarray:
+    """Where `var` holds CellProfiler's own ``<Parent>_Mean_<Child>_`` columns of a child rolled up with ``"mean"``, which the roll-up replaces."""
+    if "mean" not in stats or "aggregation" not in var:
+        return np.zeros(len(var), dtype=bool)
+    own = var["aggregation"].isna().to_numpy()
+    children = set(var.loc[~own, "object"].dropna().astype(str))
+    owners = set(var.loc[own, "object"].dropna().astype(str))
+    means = tuple(f"{owner}_Mean_{child}_" for owner in owners for child in children)
+    return own & var.index.str.startswith(means) if means else np.zeros(len(var), dtype=bool)
+
+
 def combine(
     tables: Mapping[str, AnnData],
     root: str,
@@ -320,6 +348,7 @@ def combine(
     """
     report = Omissions(root) if omissions is None else omissions
     stats = tuple(func or ())
+    check_relations(relations)
     links = {name: dict(t.uns.get("mantispy", {}).get("links", {})) for name, t in tables.items()}
     for child, parents in (relations or {}).items():
         links.setdefault(child, {}).update(parents)
@@ -335,8 +364,8 @@ def combine(
         if child in tables and parent in tables and not {child, parent} & skipped
     ]
     state = _resolve(tables, root, edges)
-    joined = sorted(name for name, (how, _, _) in state.items() if how == "join" and name != root)
-    children = sorted(name for name, (how, _, _) in state.items() if how == "aggregate")
+    joined = sorted(name for name, (how, *_) in state.items() if how == "join" and name != root)
+    children = sorted(name for name, (how, *_) in state.items() if how == "aggregate")
     report.unlinked |= set(tables) - set(state) - skipped
     if children and func is None:
         report.several |= set(children)
@@ -345,12 +374,13 @@ def combine(
     base = tables[root]
     n_root = base.n_obs
     obs = as_frame(base.obs).copy()
-    blocks: list[np.ndarray] = [_matrix(base)]
+    blocks: list[np.ndarray] = [get_matrix(base)]
     variables: list[pd.DataFrame] = [as_frame(base.var)]
     for name in joined:
-        _, rows, one_to_one = state[name]
+        _, rows, _, compartment = state[name]
         table = tables[name]
-        if one_to_one:
+        # A subset leaves out the objects it filtered by design, so only a compartment counts its orphans.
+        if compartment:
             orphans = table.n_obs - len(np.unique(rows[rows >= 0]))
             missing = int((rows < 0).sum())
             if strict and (orphans or missing):
@@ -360,19 +390,21 @@ def combine(
                 )
             report.add_orphans(name, orphans, table.n_obs)
             report.missing[name] = report.missing.get(name, 0) + missing
-        blocks.append(_gather(_matrix(table), rows))
+        blocks.append(_gather(get_matrix(table), rows))
         variables.append(as_frame(table.var))
         table_obs = as_frame(table.obs)
         obs[f"Metadata_{name}ObjectNumber"] = _gather_column(table_obs["Metadata_ObjectNumber"], rows)
         for column in (c for c in table_obs.columns if c.startswith(f"{name}_")):
             obs[column] = _gather_column(table_obs[column], rows)
 
-    if score is not None and not any(score in tables[name].obs for name in children):
+    held = score is not None and any(score in tables[name].obs for name in children)
+    report.scored |= held
+    # A read of several exports checks once that any of them held it.
+    if score is not None and not held and omissions is None:
         raise KeyError(f"score {score!r} is not a column of the objects rolled into {root}: {children}")
-    rolled = [*joined, root]
     named: dict[str, Any] = {}
     for name in children:
-        _, rows, _ = state[name]
+        _, rows, *_ = state[name]
         table = tables[name]
         linked = rows >= 0
         report.add_orphans(name, int((~linked).sum()), table.n_obs)
@@ -395,7 +427,7 @@ def combine(
                     parent=root,
                 )
             )
-        X = _matrix(table)[linked]
+        X = get_matrix(table)[linked]
         for stat in (s for s in stats if s != "count" and table.n_vars):
             blocks.append(grouped_stat(X, codes, n_root, _KERNELS[stat], ddof=1))
             var = as_frame(table.var).copy()
@@ -403,20 +435,14 @@ def combine(
             var["aggregation"] = stat
             var["parent"] = root
             variables.append(var)
-        # CellProfiler's own per-parent means of this child duplicate the ones rolled up here.
-        drop = tuple(f"{owner}_Mean_{name}_" for owner in rolled)
-        for position in range(len(rolled)):
-            keep = ~variables[position].index.str.startswith(drop)
-            if not keep.all():
-                variables[position] = variables[position].loc[keep]
-                blocks[position] = blocks[position][:, keep]
 
-    var = categorical_annotation(pd.concat(variables), variables)
+    keep = ~replaced_means(pd.concat(variables), stats)
+    var = categorical_annotation(pd.concat(variables).loc[keep], variables)
     if var.index.has_duplicates:
         raise ValueError(f"the rolled-up columns repeat names: {sorted(set(var.index[var.index.duplicated()]))[:5]}")
     if named:
         obs = pd.concat([obs, pd.DataFrame(named, index=obs.index)], axis=1)
-    X = np.hstack(blocks) if blocks else np.empty((n_root, 0))
+    X = np.hstack(blocks)[:, keep]
     result = ad.AnnData(X=X, obs=categorize_metadata(profile_obs(obs, root)), var=var)
     stamp(result, resolution="object")
     store = base.uns.get("mantispy", {})
