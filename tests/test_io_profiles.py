@@ -325,7 +325,22 @@ def test_platemap_wells_that_match_nothing_are_reported(tmp_path, capsys):
     adata = mt.io.read_profiles(path, channels=["DNA"], platemap=platemap)
 
     assert int(adata.obs["Metadata_Perturbation"].isna().sum()) == 3
-    assert "3 of 4" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "3 of 4" in err
+    # Which keys failed to match, from both sides, so a spelling mismatch shows at once.
+    assert "unmatched in obs: ['A02', 'A03', 'A04'], in the platemap: []" in " ".join(err.split())
+
+
+def test_platemap_plates_match_whatever_their_case(tmp_path):
+    """Wells matched whatever their case and plates did not, so a platemap spelling the plate p1 matched no row."""
+    path = tmp_path / "profiles.csv"
+    _frame().to_csv(path, index=False)
+    platemap = pd.DataFrame({"Metadata_Plate": [" p1"], "Metadata_Well": ["a01"], "Metadata_Perturbation": ["DMSO"]})
+
+    adata = mt.io.read_profiles(path, channels=["DNA"], platemap=platemap)
+
+    assert adata.obs["Metadata_Perturbation"].tolist()[0] == "DMSO"
+    assert adata.obs["Metadata_Plate"].tolist()[0] == "P1"
 
 
 def test_index_columns_name_the_observations(tmp_path):

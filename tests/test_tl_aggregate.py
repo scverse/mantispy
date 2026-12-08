@@ -73,6 +73,8 @@ def test_aggregate_warns_when_min_cells_wipes_a_plates_controls(caplog):
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.tl.aggregate(adata, min_cells=5)
     assert "negcon on plate P1" in caplog.text
+    # The groups themselves were dropped without a word.
+    assert "dropped 2 group(s) with fewer than min_cells=5 cells: ['P1_A01', 'P1_A02']" in caplog.text
 
 
 def _grouped_elsewhere(adata):

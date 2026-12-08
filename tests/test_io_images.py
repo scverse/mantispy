@@ -119,7 +119,7 @@ def test_outlines_the_reader_cannot_name_warn(gallery: Path, caplog) -> None:
 @pytest.mark.parametrize("lazy", [True, False])
 def test_arrays_read_back_the_same_whatever_the_width_or_the_backing(make_export, label_dtype: str, lazy: bool) -> None:
     """CellProfiler narrows its label arrays to fit the object count, so two fields of one plate can disagree."""
-    sdata = mt.io.read_cellprofiler_zarr(make_export(label_dtype=label_dtype), lazy=lazy)
+    sdata = mt.io.read_cellprofiler_spatialdata(make_export(label_dtype=label_dtype), lazy=lazy)
 
     assert sdata.labels[f"{FIELDS[0]}__Cells"].dtype == np.uint32
     assert np.asarray(sdata.images[f"{FIELDS[0]}_image"]).shape == (len(CELL_PAINTING_CHANNELS), *EXPORT_SHAPE)
@@ -132,7 +132,7 @@ def test_a_lazy_read_holds_no_file_descriptor(export: Path) -> None:
         pytest.skip("counting open descriptors needs /dev/fd")
     before = len(os.listdir("/dev/fd"))
 
-    sdata = mt.io.read_cellprofiler_zarr(export, lazy=True)
+    sdata = mt.io.read_cellprofiler_spatialdata(export, lazy=True)
 
     assert len(os.listdir("/dev/fd")) <= before, "a lazy read must not keep the HDF5 files open"
     assert np.asarray(sdata.images[f"{FIELDS[0]}_image"]).shape == (len(CELL_PAINTING_CHANNELS), *EXPORT_SHAPE)
@@ -153,12 +153,12 @@ def test_a_table_the_reader_cannot_use_says_which_module_writes_one(export: Path
     adata.write_h5ad(path)
 
     with pytest.raises(ValueError, match=match):
-        mt.io.read_cellprofiler_zarr(export)
+        mt.io.read_cellprofiler_spatialdata(export)
 
 
 def test_the_export_table_satisfies_the_schema_and_links_by_object_number(export: Path) -> None:
     """The cells table meets schema 2.0 and links to its primary-object labels by region + ObjectNumber (§18, §19)."""
-    cells = mt.io.read_cellprofiler_zarr(export).tables["cells"]
+    cells = mt.io.read_cellprofiler_spatialdata(export).tables["cells"]
 
     mt.io.validate(cells, raise_on_error=True)
     assert cells.uns["mantispy"]["resolution"] == "object"
@@ -200,7 +200,7 @@ def test_a_table_in_the_modules_own_layout_links_every_row_to_its_own_instance(e
     }
     adata.write_h5ad(path)
 
-    cells = mt.io.read_cellprofiler_zarr(export).tables["cells"]
+    cells = mt.io.read_cellprofiler_spatialdata(export).tables["cells"]
     mt.io.validate(cells, raise_on_error=True)
     read = {
         (str(region), int(number)): float(value)
@@ -214,7 +214,7 @@ def test_a_table_in_the_modules_own_layout_links_every_row_to_its_own_instance(e
 
 def test_region_and_object_number_address_a_real_label_instance(export: Path) -> None:
     """Every row's region + Metadata_ObjectNumber is an instance value present in that label element."""
-    sdata = mt.io.read_cellprofiler_zarr(export)
+    sdata = mt.io.read_cellprofiler_spatialdata(export)
     cells = sdata.tables["cells"]
 
     region = f"{FIELDS[0]}__Cells"
@@ -226,28 +226,30 @@ def test_region_and_object_number_address_a_real_label_instance(export: Path) ->
 
 
 def test_an_export_root_is_read_through_its_plate_folders(export: Path, make_export) -> None:
-    assert set(mt.io.read_cellprofiler_zarr(export.parent).images) == set(mt.io.read_cellprofiler_zarr(export).images)
+    assert set(mt.io.read_cellprofiler_spatialdata(export.parent).images) == set(
+        mt.io.read_cellprofiler_spatialdata(export).images
+    )
 
     root = make_export(plate="BR00000002").parent
     with pytest.raises(ValueError, match="holds several plates"):
-        mt.io.read_cellprofiler_zarr(root)
-    assert mt.io.read_cellprofiler_zarr(root, plate="BR00000002").images
+        mt.io.read_cellprofiler_spatialdata(root)
+    assert mt.io.read_cellprofiler_spatialdata(root, plate="BR00000002").images
 
 
 def test_an_unknown_plate_of_an_export_root_raises(export: Path) -> None:
     with pytest.raises(FileNotFoundError, match="no plate 'nope'"):
-        mt.io.read_cellprofiler_zarr(export.parent, plate="nope")
+        mt.io.read_cellprofiler_spatialdata(export.parent, plate="nope")
 
 
 def test_each_reader_points_at_the_other_layout(gallery: Path, export: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="read_cellprofiler_gallery"):
-        mt.io.read_cellprofiler_zarr(gallery)
-    with pytest.raises(ValueError, match="read_cellprofiler_zarr"):
+        mt.io.read_cellprofiler_spatialdata(gallery)
+    with pytest.raises(ValueError, match="read_cellprofiler_spatialdata"):
         mt.io.read_cellprofiler_gallery(export, batch=BATCH, plate=PLATE)
     blank = tmp_path / "blank"
     blank.mkdir()
     with pytest.raises(ValueError, match="not an ExportForSpatialData export"):
-        mt.io.read_cellprofiler_zarr(blank)
+        mt.io.read_cellprofiler_spatialdata(blank)
     with pytest.raises(ValueError, match="not a Cell Painting Gallery source"):
         mt.io.read_cellprofiler_gallery(blank, batch=BATCH, plate=PLATE)
 
@@ -268,7 +270,7 @@ def test_read_cellprofiler_reads_a_gallery_plate_from_its_csv_exports_without_im
     assert set(adata.obs["Metadata_Site"]) == {1, 2}
     assert adata.obs_names[0].startswith(f"{sites[0].name}:")
     mt.io.validate(adata, raise_on_error=True)
-    assert mt.io.read_cellprofiler(unlocated_gallery, aggregate="count").n_obs == len(cells)
+    assert mt.io.read_cellprofiler(unlocated_gallery, func="count").n_obs == len(cells)
     # A source staged without the Image tables cannot take the CSV route, and the error says what can read it.
     for site in sites:
         (site / "Image.csv").unlink()
@@ -277,10 +279,10 @@ def test_read_cellprofiler_reads_a_gallery_plate_from_its_csv_exports_without_im
 
 
 def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, make_export) -> None:
-    """read_cellprofiler returns the cell table the zarr reader reads, as one AnnData, from a plate folder or its root."""
+    """read_cellprofiler returns the cell table read_cellprofiler_spatialdata reads, as one AnnData, from a plate folder or its root."""
     cases = {
-        export: mt.io.read_cellprofiler_zarr(export),
-        export.parent: mt.io.read_cellprofiler_zarr(export),
+        export: mt.io.read_cellprofiler_spatialdata(export),
+        export.parent: mt.io.read_cellprofiler_spatialdata(export),
     }
     for path, sdata in cases.items():
         adata = mt.io.read_cellprofiler(path)
@@ -293,8 +295,8 @@ def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, ma
         assert adata.uns["mantispy"]["params"]["read_cellprofiler"]["path"] == str(path)
         mt.io.validate(adata, raise_on_error=True)
 
-    with pytest.raises(ValueError, match="aggregate= needs one table per object"):
-        mt.io.read_cellprofiler(export, aggregate="mean")
+    with pytest.raises(ValueError, match="func= needs one table per object"):
+        mt.io.read_cellprofiler(export, func="mean")
     with pytest.raises(ValueError, match="holds one table, of Cells"):
         mt.io.read_cellprofiler(export, root="Nuclei")
     with pytest.raises(ValueError, match="reads on its own"):
@@ -325,14 +327,14 @@ def test_read_cellprofiler_of_a_gallery_of_several_plates_names_them(gallery: Pa
 
 def test_image_root_finds_the_arrays_of_a_moved_export(export: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
     """The table stays behind while its arrays move, so the manifest's relative paths resolve under image_root."""
-    expected = mt.io.read_cellprofiler_zarr(export, lazy=False)
+    expected = mt.io.read_cellprofiler_spatialdata(export, lazy=False)
     moved = tmp_path_factory.mktemp("arrays")
     for name in ("images", "labels"):
         shutil.move(export / name, moved / name)
 
     with pytest.raises(FileNotFoundError):
-        mt.io.read_cellprofiler_zarr(export)
-    sdata = mt.io.read_cellprofiler_zarr(export, lazy=False, image_root=moved)
+        mt.io.read_cellprofiler_spatialdata(export)
+    sdata = mt.io.read_cellprofiler_spatialdata(export, lazy=False, image_root=moved)
 
     assert set(sdata.images) == set(expected.images)
     assert set(sdata.labels) == set(expected.labels)
@@ -374,7 +376,7 @@ import mantispy as mt
 
 readers = {{
     mt.io.read_cellprofiler: {{}},
-    mt.io.read_cellprofiler_zarr: {{}},
+    mt.io.read_cellprofiler_spatialdata: {{}},
     mt.io.read_cellprofiler_gallery: {{"batch": "b", "plate": "p"}},
 }}
 for reader, kwargs in readers.items():
