@@ -792,7 +792,18 @@ def test_the_objects_a_filter_or_a_border_discard_makes_are_linked(tmp_path):
     tables = mt.io.read_cellprofiler_csv(directory)
     assert tables["FilteredNuclei"].uns["mantispy"]["links"] == {"Nuclei": "subset"}
     assert tables["Cells"].uns["mantispy"]["links"]["FilteredNuclei"] == "compartment"
-    assert tables["BigCells"].uns["mantispy"]["links"] == {"Cells": "subset"}
+    assert tables["BigCells"].uns["mantispy"]["links"] == {"Cells": "subset", "BigNuclei": "compartment"}
+
+
+def test_an_object_filterobjects_relabels_joins_the_cell_it_was():
+    """CellProfiler links LargeCells to nothing, so they were left out; LargeCells k is the cell of LargeNuclei k."""
+    adata = mt.io.read_cellprofiler(EXPORTS / "filter_relabel")
+    large = adata.obs["Metadata_LargeCellsObjectNumber"]
+    # Nucleus 54 failed the filter, so from it on LargeNuclei and LargeCells are numbered one lower.
+    assert large.isna().sum() == 1
+    assert (large.dropna().to_numpy() < adata.obs.loc[large.notna(), "Metadata_ObjectNumber"].to_numpy()).any()
+    area = adata[:, ["Cells_AreaShape_Area", "LargeCells_AreaShape_Area"]].X[large.notna().to_numpy()]
+    np.testing.assert_array_equal(area[:, 0], area[:, 1])
 
 
 @pytest.mark.parametrize("source", ["beginner", "beginner_combined"])

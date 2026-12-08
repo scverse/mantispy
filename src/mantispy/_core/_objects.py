@@ -99,12 +99,34 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
                 links[(child, new)] = "compartment"
         # FilterObjects relabels each additional object with the objects it keeps.
         if module == "FilterObjects":
-            sources = [value for key, value in pairs if key == "Select additional object to relabel"]
-            targets = [value for key, value in pairs if key == "Name the relabeled objects"]
-            for source, target in zip(sources, targets, strict=False):
-                if source != "None":
-                    links[(target, source)] = "subset"
+            for source, target in _relabels(pairs):
+                links[(target, source)] = "subset"
+                if child:
+                    links[(target, child)] = "compartment"
     return links
+
+
+def _relabels(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The ``(object, relabelled object)`` pairs of a FilterObjects module's settings."""
+    sources = [value for key, value in pairs if key == "Select additional object to relabel"]
+    targets = [value for key, value in pairs if key == "Name the relabeled objects"]
+    return [(source, target) for source, target in zip(sources, targets, strict=False) if source != "None"]
+
+
+def relabelled(text: str) -> dict[str, str]:
+    """The objects FilterObjects relabelled in a pipeline, each with the filtered objects it kept.
+
+    CellProfiler writes no ``Parent_`` column for a relabelled object, but its object k is the one around kept object k.
+    """
+    found: dict[str, str] = {}
+    for block in _MODULE_RE.split(text):
+        header = _HEADER_RE.match(block)
+        if header is None or header.group(3) != "True" or header.group(1) != "FilterObjects":
+            continue
+        pairs = [line.strip().partition(":")[::2] for line in block.splitlines()[1:]]
+        if kept := dict(pairs).get("Name the output objects"):
+            found |= {target: kept for _, target in _relabels(pairs)}
+    return found
 
 
 def check_relations(relations: Mapping[str, Mapping[str, str]] | None) -> None:

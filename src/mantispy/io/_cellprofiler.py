@@ -24,6 +24,7 @@ from mantispy._core._objects import (
     combine,
     prefix_columns,
     profile_obs,
+    relabelled,
     statistics,
     unexplained_message,
 )
@@ -258,6 +259,10 @@ def _finish(
     }
     if empty_tables := sorted(set(raw.objects) - set(tables)):
         log.debug("left out %s, which hold no object", empty_tables)
+    # FilterObjects links the objects it relabels to nothing; their numbers are those of the objects it kept.
+    for name, kept in (relabelled(raw.pipeline) if raw.pipeline else {}).items():
+        if name in tables and kept in tables and f"Parent_{kept}" not in tables[name]:
+            tables[name] = tables[name].assign(**{f"Parent_{kept}": tables[name]["ObjectNumber"]})
     unexported: dict[str, list[str]] = {}
     for name, frame in tables.items():
         if dangling := [
@@ -401,6 +406,7 @@ def read_cellprofiler_csv(
     Each table is one row per object, stamped at object resolution, with the object's measurements in ``X`` and, in ``obs``, ``Metadata_ImageID``, ``Metadata_ObjectNumber``, the centroid as ``Metadata_Center_X``/``Metadata_Center_Y``, the number of each parent object as ``Metadata_<Parent>ObjectNumber`` and every column that is no measurement, such as the child counts and RelateObjects' ``Distance_`` to the parent.
     No row is left out: an object without a parent keeps a parent number of 0.
     ``uns["mantispy"]["links"]`` says what each link means, ``"compartment"``, ``"subset"``, ``"aggregate"`` or ``"carrier"``, as the module that made the object decides it: the pipeline text the export stores is read for it.
+    An object FilterObjects relabels has no ``Parent_`` column, so it is linked by number to the objects the filter kept, as their compartment.
     Without the pipeline, only RelateObjects' columns and the cell, cytoplasm and nucleus compartments with equal counts are read by name.
     A table with a link nothing explains is left out, with one warning naming the link and the `relations` that reads it as the tables suggest.
     ``uns["mantispy"]["image_table"]`` holds the image quality measurements, the object counts and the ``FileName_``, ``PathName_`` and ``URL_`` columns of every image, so the objects' ``obs`` does not repeat the file names.
