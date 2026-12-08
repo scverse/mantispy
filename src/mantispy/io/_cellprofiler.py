@@ -410,7 +410,7 @@ def read_cellprofiler_csv(
     An object FilterObjects relabels has no ``Parent_`` column, so it is linked by number to the objects the filter kept, as their compartment.
     Without the pipeline, only RelateObjects' columns and the cell, cytoplasm and nucleus compartments with equal counts are read by name.
     A table with a link nothing explains is left out, with one warning naming the `relations` that reads it.
-    ``uns["mantispy"]["image_table"]`` holds the image quality measurements, the object counts and the file locations of every image.
+    ``uns["mantispy"]["image_table"]``, one table the object tables share, holds every numeric measurement of each image, such as its quality, thresholds and object counts, and its file locations.
     A copy that only carries a link, such as the objects ResizeObjects writes or the children RelateObjects saves, is not returned; the link to it stays in ``obs`` and ``links`` of the tables that have one.
     An export of image measurements only, as a quality-control pipeline writes, or of images in which no object was found, gives one ``"Image"`` table of one row per image.
 
