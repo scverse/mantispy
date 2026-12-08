@@ -136,7 +136,7 @@ def test_cp_beginner_export_holds_nucleoli_to_roll_up() -> None:
     import re
 
     directory = mt.ds.cp_beginner_export()
-    cells = mt.io.read_cellprofiler(directory, aggregate=("count", "mean"))
+    cells = mt.io.read_cellprofiler(directory, func=("count", "mean"))
     image = pd.read_csv(directory / "MyExpt_Image.csv")
     assert cells.shape == (848, 757)
     assert cells.n_obs == image["Count_Cells"].sum()
