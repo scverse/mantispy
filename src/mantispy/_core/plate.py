@@ -48,9 +48,11 @@ def normalize_well(well: str) -> str:
 
 
 def unplaced_wells(wells: Iterable[str]) -> list[str]:
-    """The sorted distinct names in `wells` that name no plate row and column, such as PERISCOPE's ``Well1``."""
+    """The sorted distinct names in `wells` that name no plate row and column, such as PERISCOPE's ``Well1``; a missing well is none."""
     unplaced = set()
     for well in set(wells):
+        if pd.isna(well):
+            continue
         try:
             normalize_well(well)
         except ValueError:
@@ -88,17 +90,16 @@ def well_positions(wells: Iterable[str]) -> tuple[np.ndarray, np.ndarray]:
     Raises:
         ValueError: A well is missing, or names no plate row and column, such as PERISCOPE's ``Well1``; the message lists them.
     """
-    wells = list(wells)
-    if n_missing := sum(bool(pd.isna(well)) for well in wells):
+    codes, names = pd.factorize(np.asarray(list(wells), dtype=object))
+    if n_missing := int((codes < 0).sum()):
         raise ValueError(f"Metadata_Well has {n_missing} missing value(s), which have no plate position")
-    if unplaced := unplaced_wells(wells):
+    if unplaced := unplaced_wells(names):
         raise ValueError(
             f"the wells {unplaced[:5]} name no plate row and column, so they have no plate position. "
             "Map them onto plate wells such as 'A01' in obs['Metadata_Well'] first."
         )
-    grid = {well: (well_row(well), well_col(well)) for well in set(wells)}
-    rows = np.array([grid[well][0] for well in wells], dtype=int)
-    columns = np.array([grid[well][1] for well in wells], dtype=int)
+    rows = np.array([well_row(well) for well in names], dtype=int)[codes]
+    columns = np.array([well_col(well) for well in names], dtype=int)[codes]
     return rows, columns
 
 

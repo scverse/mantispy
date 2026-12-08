@@ -180,6 +180,13 @@ def test_a_leading_mean_is_a_per_image_statistic_read_like_median():
     assert parsed["is_feature"].all()
 
 
+def test_a_per_image_statistic_of_object_numbers_names_no_object():
+    """Image_Median_Cells_Number_Object_Number made Image_Median_Cells an object that owned every per-image median."""
+    names = ["Image_Median_Cells_AreaShape_Area", "Image_Median_Cells_Number_Object_Number", "Image_StDev_Cells_Count"]
+    names += ["Image_StDev_Cells_Number_Object_Number"]
+    assert set(parse_feature_names(names)["object"]) == {"Image"}
+
+
 @pytest.mark.parametrize("name", ["Nucleoli_Distance_Centroid_Nuclei", "Mitochondria_Distance_Minimum_Cells"])
 def test_distances_to_the_parent_are_not_features(name):
     """RelateObjects' distance from a child to its parent places the child, so it stays out of X."""

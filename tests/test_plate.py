@@ -87,6 +87,13 @@ def test_a_plate_without_positions_does_not_block_the_others(wells):
     assert np.isfinite(table.loc[placed, "cv_r2_median"])
 
 
-def test_a_missing_well_is_reported_as_missing():
+def test_a_missing_well_is_reported_as_missing(wells):
+    """A missing well was scored as an unplaced well named 'nan', which left its plate unscored without an error."""
     with pytest.raises(ValueError, match="1 missing value"):
         well_positions(["A01", np.nan])
+    obs = wells.obs.copy()
+    obs["Metadata_Well"] = obs["Metadata_Well"].astype(object)
+    obs.iloc[0, obs.columns.get_loc("Metadata_Well")] = np.nan
+    wells.obs = obs
+    with pytest.raises(ValueError, match="1 missing value"):
+        mt.pp.detect_plate_position(wells, reference=None, min_controls=2)

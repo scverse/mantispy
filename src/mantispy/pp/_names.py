@@ -20,7 +20,8 @@ def _canonical(row: dict[Hashable, Any]) -> str:
     parts = [row["object"], row["feature_group"], row["feature"], row["channel"]]
     tokens = [str(part) for part in parts if isinstance(part, str) and part]
     for key in ("params", "radial_bin", "aggregation"):
-        if isinstance(row.get(key), str) and row[key]:
+        # A roll-up count is already named by its feature (``Nucleoli_Count_count``).
+        if isinstance(row.get(key), str) and row[key] and row[key] != row["feature"]:
             tokens.append(row[key])
     return "_".join(tokens)
 
