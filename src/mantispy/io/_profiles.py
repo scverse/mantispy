@@ -188,7 +188,7 @@ def from_dataframe(
         pycytominer's per-well ``Metadata_Count_Cells``, or ``Metadata_Object_Count`` without it, and ``Metadata_Site_Count`` are copied to ``Metadata_CellCount`` and ``Metadata_SiteCount``.
 
     Raises:
-        ValueError: `df` has no rows, no column parses as a feature on `objects` and none is kept as an embedding, or two metadata prefixes normalize onto the same column name.
+        ValueError: `df` has no rows, no column parses as a feature on `objects` and none is kept as an embedding or named in `metadata_columns`, or two metadata prefixes normalize onto the same column name.
         KeyError: A name in `metadata_columns` is not in `df`.
     """
     resolution = RESOLUTION_RENAMES.get(resolution, resolution)
@@ -258,6 +258,11 @@ def from_dataframe(
     feature_names = parsed.index[keep].tolist()
 
     discarded = [c for c in candidates if c not in set(feature_names) and c not in set(opaque)]
+    if not feature_names and not opaque and not candidates and not named:
+        raise ValueError(
+            "the table holds no numeric column outside its metadata, so it has no feature; name the columns that "
+            "are metadata in metadata_columns= to read it as metadata alone"
+        )
     if not feature_names and not opaque and candidates:
         objects_seen = sorted(set(parsed["object"].dropna().astype(str)))
         raise ValueError(
@@ -330,8 +335,13 @@ def _ancestor_name(path: Path, depth: int) -> str:
     return base.name if depth == 1 else base.parents[depth - 2].name
 
 
-def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd.DataFrame:
-    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one."""
+def _join_platemap(
+    obs: pd.DataFrame, platemap: str | Path | pd.DataFrame, unmatched: list[int] | None = None
+) -> pd.DataFrame:
+    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one.
+
+    The rows it does not name are logged, or added to `unmatched`, the count and the total, for a caller that logs them once.
+    """
     frame = platemap.copy() if isinstance(platemap, pd.DataFrame) else _read_frame(Path(platemap))
     if "Metadata_Well" not in frame:
         raise ValueError("platemap must contain a 'Metadata_Well' column")
@@ -350,16 +360,39 @@ def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd
             f"such as {duplicated.head(3).to_dict('records')}, which would multiply the rows of those "
             "wells. De-duplicate the platemap first."
         ) from error
-    unmatched = int((joined.pop("_platemap_match") == "left_only").sum())
-    if unmatched:
+    missed = int((joined.pop("_platemap_match") == "left_only").sum())
+    if unmatched is not None:
+        unmatched[0] += missed
+        unmatched[1] += len(joined)
+    elif missed:
         get_logger().warning(
-            "read_profiles: %d of %d rows have no row in the platemap %s, so they lack its columns",
-            unmatched,
-            len(joined),
-            on,
+            "%d of %d rows have no row in the platemap %s, so they lack its columns", missed, len(joined), on
         )
     joined.index = obs.index
     return categorize_metadata(joined)
+
+
+def _index(
+    adata: ad.AnnData,
+    *,
+    platemap: str | Path | pd.DataFrame | None,
+    index_columns: Sequence[str] | None,
+    unmatched: list[int] | None = None,
+) -> ad.AnnData:
+    """`adata` with `platemap` joined onto ``obs``, as :func:`_join_platemap` joins it, and ``obs`` indexed by `index_columns`."""
+    obs = as_frame(adata.obs)
+    if platemap is not None:
+        obs = _join_platemap(obs, platemap, unmatched)
+    if index_columns:
+        if missing := [column for column in index_columns if column not in obs.columns]:
+            raise KeyError(f"index columns not in metadata: {missing}")
+        # Under pandas 3 a missing value stays missing through astype(str), which join cannot take.
+        index = obs[list(index_columns)].astype(str).fillna("nan").agg(":".join, axis=1)
+        if index.duplicated().any():
+            raise ValueError(f"{list(index_columns)} do not identify observations uniquely")
+        obs.index = pd.Index(index.to_numpy())
+    adata.obs = obs
+    return adata
 
 
 def read_profiles(
@@ -472,17 +505,9 @@ def read_profiles(
         resolution=resolution,
         grouped_by=grouped_by,
     )
-    obs = as_frame(adata.obs)
-    if platemap is not None:
-        obs = _join_platemap(obs, platemap)
-    if index_columns:
-        if missing := [column for column in index_columns if column not in obs.columns]:
-            raise KeyError(f"index columns not in metadata: {missing}")
-        index = obs[list(index_columns)].astype(str).agg(":".join, axis=1)
-        if index.duplicated().any():
-            raise ValueError(f"{list(index_columns)} do not identify observations uniquely")
-        obs.index = pd.Index(index.to_numpy())
-    adata.obs = obs
+    if not adata.n_vars:
+        raise ValueError(f"none of the columns of {given[:3]} is a feature, so it holds no profile")
+    adata = _index(adata, platemap=platemap, index_columns=index_columns)
     record_params(
         adata,
         "read_profiles",

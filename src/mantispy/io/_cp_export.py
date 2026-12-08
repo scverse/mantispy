@@ -7,12 +7,14 @@ Each reader here returns a :class:`RawExport` that holds the tables as ExportToS
 from __future__ import annotations
 
 import csv
-import io
+import functools
 import itertools
+import math
 import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,8 @@ SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 _DELIMITERS = {".csv": ",", ".txt": "\t"}
 #: CellProfiler's integer columns, which a table split from a wider one holds as floats.
 _INTEGER_PREFIXES = ("Number_Object_Number", "Parent_", "Children_")
+#: The encoding of a spreadsheet export; Excel's "CSV UTF-8" starts the file with a byte-order mark.
+_ENCODING = "utf-8-sig"
 #: ExportToDatabase's default column-name limit, used when the pipeline does not say.
 _MAX_NAME = 64
 #: Words of CellProfiler's measurement names, for restoring the names ExportToDatabase shortened.
@@ -50,17 +54,15 @@ class RawExport:
 
     Attributes:
         image: The image table: ``ImageNumber``, the ``Count_<Object>`` columns, image metadata and measurements.
-        objects: One table per object that has rows, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
+        objects: One table per object, keyed by the object's name, with ``ImageNumber`` and ``ObjectNumber`` and the object's columns without its name.
         pipeline: The pipeline text the export stores, or ``None``.
-        source: Where the export was read from.
         renamed_image_number: Whether an imported ``Metadata_ImageNumber`` was renamed.
     """
 
     image: pd.DataFrame
     objects: dict[str, pd.DataFrame]
     pipeline: str | None
-    source: Path
-    renamed_image_number: bool = field(default=False)
+    renamed_image_number: bool
 
 
 def export_prefix(path: Path) -> str | None:
@@ -96,9 +98,9 @@ def _read_table(path: Path) -> pd.DataFrame:
         ValueError: Two columns of the same name hold different values.
     """
     delimiter = _DELIMITERS[path.suffix]
-    with path.open(newline="") as handle:
+    with path.open(newline="", encoding=_ENCODING) as handle:
         header = next(csv.reader(handle, delimiter=delimiter), [])
-    frame = pd.read_csv(path, sep=delimiter)
+    frame = pd.read_csv(path, sep=delimiter, encoding=_ENCODING)
     if len(header) == frame.shape[1]:
         frame.columns = pd.Index(header)
     for name in frame.columns[frame.columns.duplicated()].unique():
@@ -118,10 +120,13 @@ def _split_combined(path: Path, delimiter: str) -> dict[str, pd.DataFrame]:
 
     The first header row names the object of each column and the second the column; the rows line up the objects by their object number.
     """
-    with path.open(newline="") as handle:
+    with path.open(newline="", encoding=_ENCODING) as handle:
         reader = csv.reader(handle, delimiter=delimiter)
         groups, names = next(reader), next(reader)
-    body = pd.read_csv(path, sep=delimiter, header=None, skiprows=2)
+    try:
+        body = pd.read_csv(path, sep=delimiter, header=None, skiprows=2, encoding=_ENCODING)
+    except pd.errors.EmptyDataError:
+        body = pd.DataFrame(columns=range(len(names)))
     image_number = body[groups.index("Image")]
     tables = {}
     for obj in dict.fromkeys(groups):
@@ -138,10 +143,7 @@ def _split_combined(path: Path, delimiter: str) -> dict[str, pd.DataFrame]:
 
 
 def _with_object_number(frame: pd.DataFrame) -> pd.DataFrame:
-    """The table with ``ObjectNumber`` after ``ImageNumber``, copied from ``Number_Object_Number``.
-
-    Built in one concat, since inserting a column into a wide table trips pandas' fragmentation warning.
-    """
+    """The table with ``ObjectNumber`` after ``ImageNumber``, copied from ``Number_Object_Number``."""
     number = frame["Number_Object_Number"].rename("ObjectNumber")
     return pd.concat([frame[["ImageNumber"]], number, frame.drop(columns="ImageNumber")], axis=1)
 
@@ -157,7 +159,7 @@ def _pipeline_from_csv(directory: Path, prefix: str, suffix: str) -> str | None:
     path = directory / f"{prefix}Experiment{suffix}"
     if not path.is_file():
         return None
-    frame = pd.read_csv(path, sep=_DELIMITERS[suffix])
+    frame = pd.read_csv(path, sep=_DELIMITERS[suffix], encoding=_ENCODING)
     values = frame.set_index("Key")["Value"] if "Key" in frame else pd.Series(dtype=object)
     text = values.get("Pipeline_Pipeline")
     return str(text) if isinstance(text, str) else None
@@ -168,10 +170,10 @@ def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) 
 
     Args:
         directory: The directory.
-        files: Object tables under custom file names, by object name.
+        files: Object tables under custom file names, by object name, relative to `directory`.
 
     Raises:
-        FileNotFoundError: `directory` holds no ``Image.csv`` or ``Image.txt``.
+        FileNotFoundError: `directory` holds no ``Image.csv`` or ``Image.txt``, or a file of `files` does not exist.
         ValueError: A table repeats a column with different values.
     """
     prefix = export_prefix(directory)
@@ -181,11 +183,14 @@ def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) 
     image, renamed = _imported_image_number(_read_table(directory / f"{prefix}Image{suffix}"))
     names = _object_names(image)
     paths = {name: directory / f"{prefix}{name}{suffix}" for name in names}
-    paths |= {name: Path(path) for name, path in (files or {}).items()}
+    given = {name: directory / path for name, path in (files or {}).items()}
+    if missing := [str(path) for path in given.values() if not path.is_file()]:
+        raise FileNotFoundError(f"files= names tables that do not exist: {missing}")
+    paths |= given
 
     objects: dict[str, pd.DataFrame] = {}
     for path in dict.fromkeys(path for path in paths.values() if path.is_file()):
-        with path.open(newline="") as handle:
+        with path.open(newline="", encoding=_ENCODING) as handle:
             first = next(csv.reader(handle, delimiter=_DELIMITERS[path.suffix]), [""])[0]
         if first == "Image":
             objects |= _split_combined(path, _DELIMITERS[path.suffix])
@@ -195,7 +200,7 @@ def extract_csv(directory: Path, files: Mapping[str, str | Path] | None = None) 
     for name in list(objects):
         objects[name], hit = _imported_image_number(objects[name])
         renamed |= hit
-    return RawExport(image, objects, _pipeline_from_csv(directory, prefix, suffix), directory, renamed)
+    return RawExport(image, objects, _pipeline_from_csv(directory, prefix, suffix), renamed)
 
 
 # --- ExportToDatabase -------------------------------------------------------
@@ -231,16 +236,29 @@ def _is_subsequence(short: str, word: str) -> bool:
     return all(letter in letters for letter in short)
 
 
+def _expansions(token: str, start: int, last_vowel: int, vocabulary: frozenset[str]) -> list[str]:
+    """The words of `vocabulary` a token at `start` of a shortened name can have been, the token itself among them.
+
+    When the name still holds a lower-case vowel after its first ``_``, ExportToDatabase removed only vowels, and only after the last one it kept at `last_vowel`; so a token before it is whole, and one after it differs from its word by vowels alone.
+    """
+    words = {w for w in vocabulary if len(w) > len(token) and w[0] == token[:1] and _is_subsequence(token, w)}
+    if last_vowel >= 0:
+        kept = max(0, last_vowel + 1 - start)
+        words = {w for w in words if w[:kept] == token[:kept] and re.sub("[aeiou]", "", w[kept:]) == token[kept:]}
+    return sorted({token} | words)
+
+
+@functools.lru_cache(maxsize=65536)
 def _restore(name: str, limit: int, vocabulary: frozenset[str]) -> str | None:
     """The full name a shortened column had, or ``None`` when no single candidate shortens to it."""
-    options = []
+    first = name.find("_")
+    vowels = [i for i, letter in enumerate(name) if letter in "aeiou" and i > first >= 0]
+    last_vowel = vowels[-1] if vowels else -1
+    options, start = [], 0
     for token in name.split("_"):
-        expansions = {w for w in vocabulary if len(w) > len(token) and w[0] == token[:1] and _is_subsequence(token, w)}
-        options.append(sorted({token} | expansions))
-    total = 1
-    for option in options:
-        total *= len(option)
-    if total > 200_000:
+        options.append(_expansions(token, start, last_vowel, vocabulary))
+        start += len(token) + 1
+    if math.prod(len(option) for option in options) > 200_000:
         return None
     hits = {
         candidate
@@ -294,15 +312,14 @@ def _typed(frame: pd.DataFrame, declared: dict[str, str]) -> pd.DataFrame:
     frame = frame.astype(casts)
     for column in frame.columns:
         if (column.startswith("Metadata_") or "_Metadata_" in column) and not is_numeric_dtype(frame[column]):
-            values = [_text(value) for value in frame[column]]
-            parsed = pd.read_csv(io.StringIO("\n".join(["x", *values])), keep_default_na=True)["x"]
-            if is_numeric_dtype(parsed):
-                frame[column] = parsed.to_numpy()
+            values = pd.Series([_text(value) for value in frame[column]], index=frame.index, dtype=object)
+            with suppress(ValueError):
+                frame[column] = pd.to_numeric(values)
     return frame
 
 
-def _text(value: object) -> str:
-    """A metadata value as the text a CSV export would hold.
+def _text(value: object) -> str | None:
+    """A metadata value as the text a CSV export would hold, or ``None`` where it is missing.
 
     ExportToDatabase stores a metadata value extracted as an integer as its eight little-endian bytes in a text column.
     """
@@ -310,7 +327,7 @@ def _text(value: object) -> str:
         return (
             str(int.from_bytes(value, "little", signed=True)) if len(value) == 8 else value.decode("utf-8", "replace")
         )
-    return "" if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
+    return None if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
 
 
 def _read_sql(connection: sqlite3.Connection, table: str) -> pd.DataFrame:
@@ -332,7 +349,7 @@ def extract_sqlite(path: Path) -> RawExport:
     Raises:
         FileNotFoundError: The database holds no ``Per_Image`` table.
     """
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         kinds = dict(connection.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view')"))
         prefixes = sorted((name.removesuffix("Per_Image") for name in kinds if name.endswith("Per_Image")), key=len)
@@ -386,4 +403,4 @@ def extract_sqlite(path: Path) -> RawExport:
         frame = _with_object_number(_strip(frame, name))
         objects[name], hit = _imported_image_number(_integers(frame))
         renamed |= hit
-    return RawExport(image, objects, pipeline, path, renamed)
+    return RawExport(image, objects, pipeline, renamed)

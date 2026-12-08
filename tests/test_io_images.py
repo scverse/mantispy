@@ -296,7 +296,7 @@ def test_read_cellprofiler_profiles_the_cell_table_of_an_export(export: Path, ma
     with pytest.raises(ValueError, match="holds one table, of Cells"):
         mt.io.read_cellprofiler(export, root="Nuclei")
     with pytest.raises(ValueError, match="reads on its own"):
-        mt.io.read_cellprofiler([export, export])
+        mt.io.read_cellprofiler([export, Path(__file__).parent / "data" / "cellprofiler" / "beginner"])
     make_export(plate="BR00000002")
     with pytest.raises(ValueError, match="pass one plate folder"):
         mt.io.read_cellprofiler(export.parent)

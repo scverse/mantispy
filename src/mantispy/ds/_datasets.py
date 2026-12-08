@@ -1145,6 +1145,7 @@ def _read_site(directory: Path, source: str, channels: Sequence[str]) -> AnnData
         root="Cytoplasm",
         channels=channels,
         index_columns=("Metadata_Plate", "Metadata_Well", "Metadata_Site", "Metadata_ObjectNumber"),
+        strict=True,
     )
     plate, well, site = directory.name.rsplit("-", 2)
     obs = as_frame(adata.obs)
