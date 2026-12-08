@@ -349,6 +349,10 @@ def _join_platemap(
     on = ["Metadata_Well"] + (["Metadata_Plate"] if "Metadata_Plate" in frame and "Metadata_Plate" in obs else [])
     left = obs.astype(dict.fromkeys(on, str))
     frame = frame.astype(dict.fromkeys(on, str))
+    if "Metadata_Plate" in on:
+        # Plates match as wells do, whatever their case and surrounding whitespace; obs keeps its own spelling.
+        spelling = {plate.strip().casefold(): plate for plate in left["Metadata_Plate"].unique()}
+        frame["Metadata_Plate"] = [spelling.get(plate.strip().casefold(), plate) for plate in frame["Metadata_Plate"]]
     try:
         joined = left.merge(
             frame, on=on, how="left", suffixes=("", "_platemap"), validate="m:1", indicator="_platemap_match"

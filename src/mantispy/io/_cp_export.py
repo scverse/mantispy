@@ -25,10 +25,12 @@ from mantispy._core.logging import get_logger
 
 #: The suffixes of an SQLite database ExportToDatabase writes.
 SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+#: CellProfiler's integer columns, which a table split from a wider one, or a database, holds as floats.
+_INTEGER_COLUMNS = re.compile(
+    r"(Number_Object_Number|Parent_.+|Children_.+|AreaShape_BoundingBox(Minimum|Maximum)_[XY]|Location_Center_Z)$"
+)
 #: The delimiter ExportToSpreadsheet writes behind each file suffix.
 _DELIMITERS = {".csv": ",", ".txt": "\t"}
-#: CellProfiler's integer columns, which a table split from a wider one holds as floats.
-_INTEGER_PREFIXES = ("Number_Object_Number", "Parent_", "Children_")
 #: The encoding of a spreadsheet export; Excel's "CSV UTF-8" starts the file with a byte-order mark.
 _ENCODING = "utf-8-sig"
 #: ExportToDatabase's default column-name limit, used when the pipeline does not say.
@@ -149,8 +151,8 @@ def _with_object_number(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _integers(frame: pd.DataFrame) -> pd.DataFrame:
-    """Cast CellProfiler's integer columns back from the floats a split table holds them as."""
-    columns = [c for c in frame.columns if c in ("ImageNumber", "ObjectNumber") or c.startswith(_INTEGER_PREFIXES)]
+    """Cast CellProfiler's integer columns back from the floats a split table or a database holds them as."""
+    columns = [c for c in frame.columns if c in ("ImageNumber", "ObjectNumber") or _INTEGER_COLUMNS.match(c)]
     whole = [c for c in columns if frame[c].notna().all()]
     return frame.astype(dict.fromkeys(whole, "int64"))
 

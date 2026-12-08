@@ -91,6 +91,15 @@ def aggregate(
     keep = ~(tallies[count_key] < min_cells)
     if not keep.any():
         get_logger().warning("aggregate: dropped every group, since min_cells=%d exceeds every group size", min_cells)
+    elif not keep.all():
+        small = list(_group_names(obs.loc[~keep], columns))
+        get_logger().warning(
+            "aggregate: dropped %d group(s) with fewer than min_cells=%d cells: %s%s",
+            len(small),
+            min_cells,
+            small[:10],
+            " and more" if len(small) > 10 else "",
+        )
     _warn_dropped_controls(obs, keep, resolve_control_column(adata), min_cells)
 
     obs = obs.loc[keep].reset_index(drop=True)

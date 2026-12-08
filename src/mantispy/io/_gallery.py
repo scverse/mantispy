@@ -9,9 +9,9 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 
+from mantispy._core._objects import prefix_columns
 from mantispy._core.logging import get_logger
 from mantispy._core.schema import make_image_id
-from mantispy.io._cellprofiler import _prefix
 from mantispy.io._export import _detect_layout, _require_images
 from mantispy.io._profiles import from_dataframe, read_profiles
 
@@ -351,7 +351,7 @@ def _cell_table(files: Sequence[Path], masks: Mapping[str, npt.NDArray], channel
     # The analysis tables name their columns without the object, as ExportToSpreadsheet writes them.
     # Add Metadata_Key after the concat rather than per file: a single .assign onto a wide, many-block
     # frame trips pandas' fragmentation warning, while concat consolidates the blocks first.
-    frames = [_prefix(pd.read_csv(file), "Cells") for file in files]
+    frames = [prefix_columns(pd.read_csv(file), "Cells") for file in files]
     frame = pd.concat(frames, ignore_index=True).rename(
         columns={"ImageNumber": "Metadata_ImageNumber", "ObjectNumber": "Metadata_ObjectNumber"}
     )
@@ -462,7 +462,7 @@ def read_cellprofiler_gallery(
 
     root = Path(source)
     if (layout := _detect_layout(root)) != "gallery":
-        hint = "; read it with mantispy.io.read_cellprofiler_zarr" if layout == "zarr" else ""
+        hint = "; read it with mantispy.io.read_cellprofiler_spatialdata" if layout == "spatialdata" else ""
         msg = f"{root} is not a Cell Painting Gallery source, which holds a 'workspace/' tree{hint}"
         raise ValueError(msg)
     images_dir = root / "images" if image_root is None else Path(image_root)
