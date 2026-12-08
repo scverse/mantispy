@@ -350,7 +350,7 @@ def read_cellprofiler_csv(
     The image metadata is in ``obs`` as ``Metadata_<name>``, including the ``Image_Metadata_<name>`` of an earlier run that LoadData read back.
     A table that holds only locations, as an imported mask gives, has no feature and keeps its locations in ``obs``.
     A copy that only carries a link, such as the objects ResizeObjects writes or the children RelateObjects saves, is not returned; the link to it stays in ``obs`` and ``links`` of the tables that have one.
-    An export of image measurements only, as a quality-control pipeline writes, gives one ``"Image"`` table of one row per image.
+    An export of image measurements only, as a quality-control pipeline writes, or of images in which no object was found, gives one ``"Image"`` table of one row per image.
 
     Args:
         path: The export directory.
@@ -411,7 +411,7 @@ def _read_tables(
     if files and kind != "csv":
         raise ValueError(f"files= names the tables of a spreadsheet export, and {path} is an SQLite database")
     raw = extract_csv(path, files) if kind == "csv" else extract_sqlite(_database(path))
-    if not raw.objects:
+    if not any(len(frame) for frame in raw.objects.values()):
         return {"Image": _image_only(raw, channels, sentinels)}
     return _finish(raw, relations=relations, channels=channels, sentinels=sentinels, root=root)
 
