@@ -2,6 +2,7 @@
 
 from mantispy._core.schema import validate
 
+from ._cellprofiler import read_cellprofiler, read_cellprofiler_csv, read_cellprofiler_sqlite
 from ._export import read_cellprofiler_spatialdata
 from ._gallery import read_cellprofiler_gallery
 from ._jump import read_jump, unexpressed_genes
@@ -12,8 +13,11 @@ __all__ = [
     "from_dataframe",
     "from_embedding",
     "read",
+    "read_cellprofiler",
+    "read_cellprofiler_csv",
     "read_cellprofiler_gallery",
     "read_cellprofiler_spatialdata",
+    "read_cellprofiler_sqlite",
     "read_jump",
     "read_profiles",
     "stamp",

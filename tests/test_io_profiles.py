@@ -288,8 +288,14 @@ def test_a_directory_of_parquet_parts_reads_as_cells(tmp_path):
 
 
 def test_a_directory_with_nothing_to_read_says_so(tmp_path):
-    with pytest.raises(FileNotFoundError, match="neither an ExportToSpreadsheet Image.csv nor .parquet parts"):
+    with pytest.raises(FileNotFoundError, match="holds no .parquet parts"):
         mt.io.read_profiles(tmp_path)
+
+
+def test_a_cellprofiler_export_is_pointed_at_read_cellprofiler(cellprofiler_dir):
+    """read_profiles reads flat tables; an export's object tables are joined by read_cellprofiler."""
+    with pytest.raises(ValueError, match="read_cellprofiler"):
+        mt.io.read_profiles(cellprofiler_dir)
 
 
 def test_an_unknown_on_column_mismatch_is_refused(tmp_path):
@@ -344,6 +350,18 @@ def test_index_columns_name_the_observations(tmp_path):
         mt.io.read_profiles(path, index_columns=("Metadata_Plate",))
     with pytest.raises(KeyError, match="index columns not in metadata"):
         mt.io.read_profiles(path, index_columns=("Metadata_Nope",))
+    # Under pandas 3 a well the platemap leaves without a value broke the join with a TypeError.
+    platemap = pd.DataFrame({"Metadata_Well": ["A01"], "Metadata_Perturbation": ["DMSO"]})
+    adata = mt.io.read_profiles(path, platemap=platemap, index_columns=("Metadata_Well", "Metadata_Perturbation"))
+    assert adata.obs_names.tolist() == ["A01:DMSO", "A02:nan", "A03:nan", "A04:nan"]
+
+
+def test_a_table_without_a_feature_is_refused(tmp_path):
+    """A platemap read as a profile gave an object with no feature, which validate then refused."""
+    path = tmp_path / "platemap.csv"
+    pd.DataFrame({"Metadata_Well": ["A01", "A02"], "Metadata_Perturbation": ["DMSO", "x"]}).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="no feature"):
+        mt.io.read_profiles(path)
 
 
 def test_stamp_refuses_what_the_resolution_needs_and_obs_lacks():

@@ -25,6 +25,7 @@ RelateObjects writes the per-parent mean of each child column as ``<Parent>_Mean
 
 from __future__ import annotations
 
+import functools
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -405,7 +406,15 @@ def parse_feature_names(
         A frame indexed by ``names`` with the columns listed in :data:`COLUMNS`.
         Text columns are ``category`` dtype (so they survive an h5ad round trip even when they are entirely missing) and ``is_feature`` is ``bool``.
     """
-    names = list(names)
+    key = None if channels is None else tuple(channels)
+    return _parse_feature_names(tuple(names), key, convention).copy()
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_feature_names(
+    names: tuple[str, ...], channels: tuple[str, ...] | None, convention: Literal["cellprofiler", "cp_measure"] | None
+) -> pd.DataFrame:
+    """:func:`parse_feature_names`, kept for the exports of a list read, which share their columns."""
     if convention is None:
         convention = "cp_measure" if any("__" in str(name) for name in names) else "cellprofiler"
     if convention == "cp_measure":
