@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pandas as pd
 
+from mantispy._core._objects import KEYS, prefix_columns
 from mantispy._core.features import CHANNEL_BEARING_GROUPS
 from mantispy._core.logging import get_logger
 from mantispy._core.schema import make_image_id
 
-_KEYS = ("ImageNumber", "ObjectNumber")
 _FILENAME_RE = re.compile(r"^(?:Image_)?FileName_(.+)$")
 _NOT_OBJECTS = ("Image", "Experiment")
 
@@ -64,12 +64,6 @@ def infer_channels(image: pd.DataFrame, features: Sequence[str] = ()) -> list[st
         tails = [f"_{match[1]}_" for feature in features if (match := _CHANNEL_TAIL_RE.search(feature))]
         return sorted(measured | {name for name in names - measured if any(f"_{name}_" in tail for tail in tails)})
     return sorted({name.removeprefix("Orig").removeprefix("Illum") for name in names if not name.endswith("Outlines")})
-
-
-def _prefix(frame: pd.DataFrame, obj: str) -> pd.DataFrame:
-    """Prefix an object's columns with its name, leaving the join keys and metadata alone."""
-    keep = (f"{obj}_", "Metadata_")
-    return frame.rename(columns={c: c if c in _KEYS or c.startswith(keep) else f"{obj}_{c}" for c in frame.columns})
 
 
 def _link_columns(
@@ -160,10 +154,10 @@ def read_export(
         raise FileNotFoundError(f"no {prefix}{primary_object}.csv in {directory}; found {found}")
     children = [name for name in found if name != primary_object and (objects is None or name in objects)]
 
-    merged = _prefix(pd.read_csv(directory / f"{prefix}{primary_object}.csv"), primary_object)
+    merged = prefix_columns(pd.read_csv(directory / f"{prefix}{primary_object}.csv"), primary_object)
     n_primary = len(merged)
     for obj in children:
-        child = _prefix(pd.read_csv(directory / f"{prefix}{obj}.csv"), obj)
+        child = prefix_columns(pd.read_csv(directory / f"{prefix}{obj}.csv"), obj)
         merged = pd.concat([merged, _join_child(merged, child, primary_object, obj, strict_one_to_one)], axis=1)
     if len(merged) != n_primary:
         raise AssertionError("object join changed the row count")
@@ -185,7 +179,7 @@ def read_export(
             if source in table.columns:
                 table[f"Metadata_Center_{axis}"] = table[source].to_numpy()
                 break
-    table = table.rename(columns={key: f"Metadata_{key}" for key in _KEYS})
+    table = table.rename(columns={key: f"Metadata_{key}" for key in KEYS})
     table["Metadata_ObjectType"] = primary_object
     table["Metadata_ImageID"] = make_image_id(table)
     return table, image, infer_channels(image, list(table.columns))
