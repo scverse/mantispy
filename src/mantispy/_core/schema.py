@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -217,22 +217,24 @@ class Finding:
     Attributes:
         code: What was found, a stable name such as ``"ref.dangling"``.
         severity: ``"error"``, ``"warning"`` or ``"info"``.
-        objects: The objects involved, the child first where there is a link.
+        objects: The objects involved: the table at fault first, then the tables it affects, so the child first where there is a link.
         count: How many rows, images or objects show it.
         total: Out of how many.
-        examples: Up to five ``(image, object)`` keys of rows that show it.
-        fix: The argument that resolves it, where one does.
-        message: What was found, in a sentence.
+        examples: Up to five ``(image, object)`` keys of rows that show it, with object 0 for an image.
+        fix: What to do about it in CellProfiler or in the call, where something does.
+        message: What was found, where, and the likely cause in CellProfiler.
+        source: The export it was found in, when several were checked.
     """
 
     code: str
-    severity: str
+    severity: Literal["error", "warning", "info"]
     objects: tuple[str, ...]
     count: int = 0
     total: int = 0
     examples: tuple[tuple[Any, int], ...] = ()
     fix: str | None = None
     message: str = ""
+    source: str | None = None
 
 
 @dataclass(frozen=True)

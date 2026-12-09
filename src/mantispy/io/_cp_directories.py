@@ -20,7 +20,7 @@ from mantispy._core._reduce import get_matrix
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.provenance import record_params
-from mantispy.io._cellprofiler import _kind, _profile, _read_tables
+from mantispy.io._cellprofiler import _check_export, _kind, _profile, _read_tables
 from mantispy.io._profiles import Unmatched, read
 
 
@@ -102,7 +102,7 @@ def read_directories(
     """The profile of several exports, as :func:`~mantispy.io.read_cellprofiler` documents it.
 
     Each export is read and rolled up on its own, and either kept or, with `out`, written to a part file and dropped.
-    The links of every export are checked into `findings`, whose errors are raised together once all are read.
+    The links of every export are checked into `findings`, whose errors are raised together once all are checked; after an export with an error, the others are only checked, from their key columns.
     Exports of image measurements only give one row per image when `images_only` allows it and no export has a root.
     The parts are then given the same features and ``obs`` columns and stacked once.
     """
@@ -141,7 +141,6 @@ def read_directories(
     parts: list[AnnData] = []
     image_only: list[AnnData] = []
     without_root: list[str] = []
-    sources: list[str] = []
     candidates: set[str] = set()
     # What every roll-up leaves out, logged once for the read rather than once per export.
     omissions = Omissions(root)
@@ -155,8 +154,13 @@ def read_directories(
     ) as scratch:
         for path, kind in kinds.items():
             label = labels[path]
-            tables = _read_tables(path, kind, run=label if several else None, root=root, findings=findings, **read)
-            # An export with an error is still read, so that one error lists the problems of every export.
+            run = label if several else None
+            # Once an export has an error, the others are only checked, so that one error lists the problems of all.
+            if findings.failed:
+                check = _check_export(path, kind, files=read["files"], relations=read["relations"], root=root)
+                findings.add(check, str(path), run)
+                continue
+            tables = _read_tables(path, kind, run=run, root=root, findings=findings, **read)
             if findings.failed:
                 continue
             image_table = next(iter(tables.values())).uns["mantispy"]["image_table"]
@@ -182,7 +186,6 @@ def read_directories(
                     # Only the annotation is kept; the matrix is on disk.
                     part = AnnData(obs=as_frame(part.obs), var=as_frame(part.var), uns=part.uns)
                 parts.append(part)
-                sources.append(label)
         findings.finish()
         omissions.log()
         unmatched.log()

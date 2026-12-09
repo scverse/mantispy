@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 
-from mantispy._core._links import Findings, check, prepare
+from mantispy._core._links import Findings, check, is_key, prepare
 from mantispy._core._objects import (
     KEYS,
     ChannelFilter,
@@ -20,6 +20,7 @@ from mantispy._core._objects import (
     carriers,
     combine,
     prefix_columns,
+    prefixed,
     profile_obs,
     statistics,
 )
@@ -29,7 +30,7 @@ from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.plate import normalize_wells
 from mantispy._core.provenance import record_params
-from mantispy._core.schema import make_image_id
+from mantispy._core.schema import ValidationReport, make_image_id
 from mantispy.io._cp_export import SQLITE_SUFFIXES, RawExport, export_prefix, extract_csv, extract_sqlite
 from mantispy.io._export import _detect_layout, export_plate_dirs, is_export_plate_dir, read_cellprofiler_spatialdata
 from mantispy.io._profiles import Unmatched, _index, from_dataframe, replace_sentinels
@@ -249,11 +250,12 @@ def _finish(
     root: str | None = None,
     findings: Findings | None = None,
     run: str | None = None,
+    source: str | None = None,
 ) -> dict[str, AnnData]:
-    """Turn the tables of an export into one stamped AnnData per object.
+    """Turn the tables of an export into one stamped AnnData per object, `source` naming its path in `findings`.
 
     The links are checked first, and the findings added to `findings`; a table with a link nothing classifies is left out.
-    Without `findings`, an error raises here and the warnings are logged here.
+    Without `findings`, an error raises here and the warnings are logged here; with it, an error returns no table.
 
     Raises:
         ValueError: The export measured objects in 3D, or without `findings`, the links have an error.
@@ -274,21 +276,28 @@ def _finish(
     tables, relabels, unexported = prepare(objects, raw.pipeline)
     if empty_tables := sorted(set(raw.objects) - set(tables)):
         log.debug("left out %s, which hold no object", empty_tables)
-    if unexported:
-        log.info("left out the links to objects that have no table: %s", unexported)
 
     prefixed = {name: prefix_columns(frame, name) for name, frame in tables.items()}
     measured, vocabulary = _measured(
         {name: list(frame.select_dtypes("number").columns) for name, frame in prefixed.items()}, image, channels
     )
     report = check(
-        tables, image, measured=measured, pipeline=raw.pipeline, relations=relations, relabels=relabels, root=root
+        tables,
+        image,
+        measured=measured,
+        pipeline=raw.pipeline,
+        relations=relations,
+        relabels=relabels,
+        unexported=unexported,
+        relationships=raw.relationships,
+        root=root,
     )
     gathered = findings or Findings(root)
-    gathered.add(report, run)
+    gathered.add(report, source, run)
     if findings is None:
         gathered.finish()
-    assert report.graph is not None
+    if gathered.failed or report.graph is None:
+        return {}
     links = report.graph.links
     # A copy that only carries a link adds nothing a profile can use, so it is not returned.
     hidden = set(carriers(links, measured))
@@ -474,7 +483,45 @@ def _read_tables(
     if not any(len(frame) for frame in raw.objects.values()):
         return {"Image": _image_only(raw, channels, sentinels, run)}
     return _finish(
-        raw, relations=relations, channels=channels, sentinels=sentinels, root=root, findings=findings, run=run
+        raw,
+        relations=relations,
+        channels=channels,
+        sentinels=sentinels,
+        root=root,
+        findings=findings,
+        run=run,
+        source=str(path),
+    )
+
+
+def _check_export(
+    path: Path,
+    kind: str,
+    *,
+    files: Mapping[str, str | Path] | None = None,
+    relations: Mapping[str, Mapping[str, str]] | None = None,
+    root: str | None = None,
+) -> ValidationReport:
+    """The findings of one export, read from its key columns alone."""
+    raw = extract_csv(path, files, is_key) if kind == "csv" else extract_sqlite(_database(path), is_key)
+    tables, relabels, unexported = prepare(raw.objects, raw.pipeline)
+    headers = {name: raw.headers[name] for name in tables}
+    measured, _ = _measured(
+        {name: prefixed(columns, name) for name, columns in headers.items()},
+        pd.DataFrame(columns=raw.headers.get("Image", [])),
+        None,
+    )
+    return check(
+        tables,
+        raw.image,
+        measured=measured,
+        pipeline=raw.pipeline,
+        relations=relations,
+        columns=headers,
+        relabels=relabels,
+        unexported=unexported,
+        relationships=raw.relationships,
+        root=root,
     )
 
 
@@ -664,6 +711,7 @@ def read_cellprofiler(
         path: The export directory or database, or a list of them.
         root: The object one row of the profile is, ``"Cells"`` when left out.
             Left out, an export of image measurements only gives one row per image.
+            :func:`validate_links` reads ``root=None`` as no root instead, and checks each link on its own.
         func: The statistics to roll the objects a root has several of into it with, from ``"count"``, ``"mean"``, ``"median"`` and ``"std"``.
         platemap: A table, or a path to one, with a ``Metadata_Well`` column and optionally ``Metadata_Plate``, left-joined onto ``obs``.
         index_columns: ``obs`` columns joined with ``:`` into the observation index.
@@ -675,7 +723,7 @@ def read_cellprofiler(
         sentinels: Values in the feature matrix that stand for missing, replaced with NaN before any statistic is taken.
         relations: What a link means, by child and then by parent, as for :func:`read_cellprofiler_csv`.
         files: Object tables under custom file names in each export, by object name, for a spreadsheet export.
-        strict: Raise instead of warning when rows link to no root or a root has no compartment, an object is not linked to `root`, the rows of an object differ from the image table's counts, or an export lacks a table another holds.
+        strict: Raise instead of warning when rows link to no root or a root has no compartment, an object is not linked to `root`, the rows of an object differ from the image table's counts or a parent's count of its children from them, or an export lacks a table.
             A compartment row without a root is otherwise left out, and a root without a compartment gets NaN for its features.
         score: With `func`, a numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that made the unanimous call, as :func:`~mantispy.tl.aggregate_objects` does.
         skip_non_exports: Skip the paths of a list that are not CellProfiler exports, with one log line naming them, instead of raising.
