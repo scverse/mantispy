@@ -12,13 +12,33 @@ import pandas as pd
 import pytest
 
 import mantispy as mt
+from mantispy._core import _links
 from mantispy._core.schema import validate
+from mantispy.io import _cellprofiler
 
 #: Slices of real exports of the CellProfiler tutorials and of PERISCOPE (cpg0021, plate CP257A, Well1 site 21):
 #: the first images and a few linked objects of each table, with absolute paths scrubbed.
 #: The SQLite databases hold the same objects as the CSV slices of the same tutorial.
 EXPORTS = Path(__file__).parent / "data" / "cellprofiler"
 SQLITE = EXPORTS / "sqlite"
+#: How the count check's warning starts: the slices above keep the image table's Count_ columns of the whole export.
+COUNTS_DIFFER = "the rows of "
+
+
+def _warnings_besides_counts(caplog) -> list[str]:
+    """The warnings logged, without the one the count check gives on every slice."""
+    return [r.getMessage() for r in caplog.records if not r.getMessage().startswith(COUNTS_DIFFER)]
+
+
+def _with_sliced_counts(directory: Path, image: str = "Image.csv") -> Path:
+    """`directory` with its image table counting the rows its slices keep, so the count check passes."""
+    frame = pd.read_csv(directory / image)
+    for column in [c for c in frame.columns if c.startswith("Count_")]:
+        path = directory / image.replace("Image", column.removeprefix("Count_"))
+        rows = pd.read_csv(path).groupby("ImageNumber").size() if path.is_file() else pd.Series(dtype=int)
+        frame[column] = frame["ImageNumber"].map(rows).fillna(0).astype(int)
+    frame.to_csv(directory / image, index=False)
+    return directory
 
 
 def _assert_same_tables(left: dict, right: dict) -> None:
@@ -82,7 +102,7 @@ def test_an_object_without_a_link_is_left_out_not_paired_by_number(tmp_path, mak
     with caplog.at_level(logging.INFO, logger="scverse.mantispy"):
         adata = mt.io.read_cellprofiler(directory)
     assert not [name for name in adata.var_names if name.startswith("Nuclei_")]
-    assert "['Nuclei'], which are not linked to Cells" in caplog.text
+    assert "Nuclei links to no other object, so the read leaves it out" in caplog.text
 
 
 def test_a_compartment_that_is_not_one_to_one_raises(tmp_path, make_cellprofiler_dir):
@@ -107,7 +127,7 @@ def test_a_link_nothing_explains_leaves_its_table_out_and_suggests_its_kind(tmp_
         adata = mt.io.read_cellprofiler(directory, func="count")
     assert "Spots" not in tables
     assert "Spots_count" not in adata.var_names
-    assert caplog.text.count("left out ['Spots']: cannot tell what the link(s) Spots -> Cells mean") == 2
+    assert caplog.text.count("Nothing says what the link from Spots to Cells means") == 2
     assert suggestion in caplog.text
     # The root's own links decide what a row is, so they are never guessed.
     with pytest.raises(ValueError, match=re.escape(suggestion)):
@@ -245,15 +265,15 @@ def test_the_image_table_keeps_every_image_measurement_once():
     assert not [name for name in mt.io.read_cellprofiler(EXPORTS / "beginner").var_names if "Threshold" in name]
 
 
-def test_link_columns_to_objects_without_a_table_are_left_out(tmp_path, make_cellprofiler_dir, caplog):
-    """JUMP links Cells to CellsIncludingEdges, which it counts but never exports."""
+def test_a_link_to_the_objects_a_subset_was_filtered_from_needs_no_table(tmp_path, make_cellprofiler_dir):
+    """JUMP links Cells to CellsIncludingEdges, which it counts but never exports; a missing compartment is an error."""
     directory = make_cellprofiler_dir(tmp_path / "edges")
     pd.read_csv(directory / "Cells.csv").assign(Parent_CellsIncludingEdges=1).to_csv(
         directory / "Cells.csv", index=False
     )
-    with caplog.at_level(logging.INFO, logger="scverse.mantispy"):
-        tables = mt.io.read_cellprofiler_csv(directory)
-    assert "CellsIncludingEdges" in caplog.text
+    with pytest.raises(ValueError, match="The export has no CellsIncludingEdges table, but Cells link to"):
+        mt.io.read_cellprofiler_csv(directory)
+    tables = mt.io.read_cellprofiler_csv(directory, relations={"Cells": {"CellsIncludingEdges": "subset"}})
     assert "Metadata_CellsIncludingEdgesObjectNumber" not in tables["Cells"].obs
 
 
@@ -265,6 +285,9 @@ def test_a_compartment_without_a_root_is_kept_in_its_table_and_left_out_of_the_p
     nuclei = pd.read_csv(directory / "Nuclei.csv")
     nuclei.loc[0, "Parent_Cells"] = 0
     nuclei.to_csv(directory / "Nuclei.csv", index=False)
+    cells = pd.read_csv(directory / "Cells.csv")
+    cells.loc[0, "Children_Nuclei_Count"] = 0
+    cells.to_csv(directory / "Cells.csv", index=False)
 
     tables = mt.io.read_cellprofiler_csv(directory)
     assert tables["Nuclei"].n_obs == len(nuclei)
@@ -322,7 +345,7 @@ def test_a_combined_table_splits_into_the_per_object_tables(caplog):
         combined = mt.io.read_cellprofiler_csv(
             EXPORTS / "beginner_combined", relations={"NucleoliChildObjects": {"Nucleoli": "carrier"}}
         )
-    assert not caplog.text
+    assert not _warnings_besides_counts(caplog)
     _assert_same_tables(combined, beginner)
 
 
@@ -699,10 +722,7 @@ def test_children_linking_to_no_root_are_counted_in_one_warning(caplog):
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count")
     lines = [record.getMessage() for record in caplog.records if "link to no Cells" in record.getMessage()]
-    assert lines == [
-        "left out 3 of 9 BarcodeFoci, 3 of 9 Foci, 3 of 3 Foci_NonCellEdge object(s), which link to no Cells; "
-        "the per-object readers keep every row"
-    ]
+    assert lines == ["left out 3 of 9 Foci object(s), which link to no Cells; the per-object readers keep every row."]
 
 
 def test_aggregated_areas_are_not_scored_as_cell_areas_and_names_keep_the_statistic(beginner, caplog):
@@ -837,8 +857,8 @@ def test_a_site_whose_counted_children_have_no_table_is_missing_not_zero(tmp_pat
     second = adata.obs_names.str.startswith("s2:")
     assert np.isnan(adata[second, "Nucleoli_count"].X).all()
     assert not np.isnan(adata[~second, "Nucleoli_count"].X).any()
-    assert sum("Nucleoli" in r.getMessage() and "['s2']" in r.getMessage() for r in caplog.records) == 1
-    with pytest.raises(ValueError, match=r"Nucleoli.*\['s2'\]"):
+    assert sum(r.getMessage().startswith("s2: The image table counts Nucleoli ") for r in caplog.records) == 1
+    with pytest.raises(ValueError, match=r"s2: The image table counts Nucleoli "):
         mt.io.read_cellprofiler(sites, func=("count", "mean"), strict=True)
 
 
@@ -869,8 +889,11 @@ def test_several_exports_warn_once_for_the_read_and_name_the_possible_roots(tmp_
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.io.read_cellprofiler(sites)
     assert [record.getMessage() for record in caplog.records] == [
+        "the rows of Cells in 4 of 4, Cytoplasm in 4 of 4, Nuclei in 4 of 4, Nucleoli in 4 of 4, NucleoliChildObjects "
+        "in 4 of 4 image(s) differ from the image table's Count_ columns, as in an export that was cut or did not "
+        "finish.",
         "left out ['Nucleoli'], of which one Cells can have several; pass func= (for example "
-        "func=('count', 'mean')) to roll them into it"
+        "func=('count', 'mean')) to roll them into it",
     ]
     with pytest.raises(ValueError, match=r"no 'Nope' table in any of the 2 exports; pass root= one of \['Cells'"):
         mt.io.read_cellprofiler(sites, root="Nope")
@@ -1000,10 +1023,11 @@ def test_cellprofilers_own_means_are_left_out_only_where_mean_replaces_them():
     assert not means(mt.io.read_cellprofiler(EXPORTS / "beginner", func=("count", "mean")))
 
 
-def test_strict_counts_compartments_and_not_what_a_filter_left_out(caplog):
+def test_strict_counts_compartments_and_not_what_a_filter_left_out(tmp_path, caplog):
     """Foci_NonCellEdge is a filtered subset of BarcodeFoci, whose other foci strict read as compartment orphans."""
+    directory = _with_sliced_counts(shutil.copytree(EXPORTS / "periscope_site21", tmp_path / "site21"))
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
-        adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", root="Foci_NonCellEdge", strict=True)
+        adata = mt.io.read_cellprofiler(directory, root="Foci_NonCellEdge", strict=True)
     assert adata.n_obs == 3
     assert "BarcodeFoci" not in caplog.text
 
@@ -1019,7 +1043,7 @@ def test_a_compartment_shared_by_several_roots_raises(tmp_path, make_cellprofile
     cells = pd.read_csv(directory / "Cells.csv")
     cells.loc[:2, "Parent_Nuclei"] = 1
     cells.to_csv(directory / "Cells.csv", index=False)
-    with pytest.raises(ValueError, match="but 1 Nuclei object"):
+    with pytest.raises(ValueError, match="but 1 Nuclei have more than one Cells"):
         mt.io.read_cellprofiler(directory)
 
 
@@ -1179,3 +1203,354 @@ def test_exports_of_the_same_name_and_a_stray_database_are_told_apart(tmp_path):
     (tmp_path / "thumbs" / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
     adata = mt.io.read_cellprofiler([*sites, tmp_path / "thumbs"], skip_non_exports=True)
     assert {name.split(":")[0] for name in adata.obs_names} == {"p1/analysis", "p2/analysis"}
+
+
+# --- the link check ----------------------------------------------------------
+
+FIXTURES = [
+    "advanced",
+    "beginner",
+    "beginner_combined",
+    "beginner_nulltab",
+    "filter_keep_removed",
+    "filter_relabel",
+    "periscope_site21",
+    "qc",
+    "translocation",
+    *(f"sqlite/{db.name}" for db in sorted(SQLITE.glob("*.db"))),
+]
+
+
+def _codes(report) -> list[tuple[str, str]]:
+    return sorted((f.code, f.severity) for f in report.findings)
+
+
+@pytest.fixture
+def reader_findings(monkeypatch):
+    """The findings of every export the readers check."""
+    found = []
+    add = _links.Findings.add
+
+    def record(self, report, *args, **kwargs):
+        found.append(report)
+        return add(self, report, *args, **kwargs)
+
+    monkeypatch.setattr(_links.Findings, "add", record)
+    return found
+
+
+@pytest.mark.parametrize("source", FIXTURES)
+def test_every_fixture_has_no_link_error_and_the_check_finds_what_the_reader_does(source, reader_findings):
+    path = EXPORTS / source
+    report = mt.io.validate_links(path, root=None)
+    assert report.ok, report.errors
+    read = mt.io.read_cellprofiler_sqlite if path.suffix == ".db" else mt.io.read_cellprofiler_csv
+    reader_findings.clear()
+    tables = read(path)
+    assert {name: report.graph.links.get(name, {}) for name in tables} == {
+        name: table.uns["mantispy"]["links"] for name, table in tables.items()
+    }
+    assert [_codes(r) for r in reader_findings] == ([_codes(report)] if reader_findings else [])
+    if "Cells" in tables:
+        expected = _codes(mt.io.validate_links(path))
+        reader_findings.clear()
+        mt.io.read_cellprofiler(path, func="count")
+        assert [_codes(r) for r in reader_findings] == [expected]
+
+
+def _edit(directory: Path, table: str, edit) -> None:
+    path = directory / f"MyExpt_{table}.csv"
+    frame = pd.read_csv(path)
+    edit(frame)
+    frame.to_csv(path, index=False)
+
+
+def _set(column, row, value):
+    def edit(frame):
+        frame.loc[row, column] = value
+
+    return edit
+
+
+_SPLIT = (
+    "\nSplitOrMergeObjects:[module_num:99|svn_version:'Unknown'|variable_revision_number:6|show_window:False|"
+    "notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+    "    Select the input objects:Nuclei\n    Name the new objects:Nucleoli\n"
+)
+
+
+def _split(directory: Path) -> None:
+    path = directory / "MyExpt_Experiment.csv"
+    frame = pd.read_csv(path)
+    frame.loc[frame["Key"] == "Pipeline_Pipeline", "Value"] += _SPLIT
+    frame.to_csv(path, index=False)
+
+
+def _twice(directory: Path) -> None:
+    for path in directory.glob("MyExpt_*.csv"):
+        if path.name != "MyExpt_Experiment.csv":
+            frame = pd.read_csv(path)
+            pd.concat([frame, frame]).to_csv(path, index=False)
+
+
+@pytest.mark.parametrize(
+    ("code", "severity", "count", "edit"),
+    [
+        ("key.duplicate", "error", 2, _twice),
+        ("link.unexplained", "warning", 0, lambda d: (d / "MyExpt_Experiment.csv").unlink()),
+        ("link.split", "error", 0, _split),
+        (
+            "link.cycle",
+            "error",
+            0,
+            lambda d: _edit(d, "Nuclei", lambda f: f.insert(2, "Parent_Cells", f["ObjectNumber"])),
+        ),
+        ("ref.dangling", "error", 1, lambda d: _edit(d, "Nucleoli", _set("Parent_Nuclei", 0, 99))),
+        ("ref.orphan", "warning", 1, lambda d: _edit(d, "Nucleoli", _set("Parent_Nuclei", 0, 0))),
+        ("ref.count_mismatch", "warning", 2, lambda d: None),
+        ("ref.missing_table", "error", 0, lambda d: (d / "MyExpt_Nuclei.csv").unlink()),
+        ("ref.missing_table", "warning", 2, lambda d: (d / "MyExpt_Cytoplasm.csv").unlink()),
+        ("card.compartment", "error", 1, lambda d: _edit(d, "Cytoplasm", _set("Parent_Cells", 1, 1))),
+        ("card.children_count", "warning", 1, lambda d: _edit(d, "Nuclei", _set("Children_Nucleoli_Count", 0, 99))),
+        ("path.ambiguous", "error", 2, lambda d: _edit(d, "Cytoplasm", _set("Parent_Nuclei", [0, 1], [2, 1]))),
+        (
+            "path.unlinked",
+            "warning",
+            33,
+            lambda d: _edit(d, "Nucleoli", lambda f: f.drop(columns="Parent_Nuclei", inplace=True)),
+        ),
+    ],
+)
+def test_each_finding_is_found_on_a_cut_export(tmp_path, code, severity, count, edit):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    edit(directory)
+    found = [f for f in mt.io.validate_links(directory).findings if f.code == code]
+    assert [(f.severity, f.count) for f in found][:1] == [(severity, count)]
+    assert found[0].fix
+
+
+def test_a_missing_table_others_link_to_fails_the_read_and_says_how_to_export_it(tmp_path):
+    """Without the nuclei, the profile lost every Nuclei feature without a word."""
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    (directory / "MyExpt_Nuclei.csv").unlink()
+    report = mt.io.validate_links(directory)
+    assert not report.ok
+    assert report.errors[0].startswith("The export has no Nuclei table, but Cells link to Nuclei and the image table")
+    with pytest.raises(ValueError, match="Select Nuclei in ExportToSpreadsheet"):
+        mt.io.read_cellprofiler(directory)
+
+
+def test_a_dangling_link_is_one_finding_on_the_table_that_lacks_the_object(tmp_path):
+    """Its knock-on effects, a disagreeing child count and the orphans, are in its message, not findings of their own."""
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    _edit(directory, "Cells", _set("Parent_Nuclei", 2, 999))
+    findings = mt.io.validate_links(directory).findings
+    assert {f.code for f in findings} - {"ref.count_mismatch"} == {"ref.dangling"}
+    (dangling,) = [f for f in findings if f.code == "ref.dangling"]
+    assert dangling.objects == ("Nuclei", "Cells")
+    assert "image 1, Cells 3 names Nuclei 999, but image 1 has Nuclei 1 to " in dangling.message
+    assert "Nuclei's Children_Cells_Count disagrees in 1 Nuclei" in dangling.message
+    # A carrier that names objects of a cut table points at that table.
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "cut")
+    _edit(directory, "Nucleoli", lambda f: f.drop(index=f.index[-3:], inplace=True))
+    (dangling,) = [f for f in mt.io.validate_links(directory).findings if f.code == "ref.dangling"]
+    assert dangling.objects == ("Nucleoli", "NucleoliChildObjects")
+    assert dangling.count == 3
+
+
+def test_duplicated_keys_are_an_error_not_a_crash(tmp_path):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    _twice(directory)
+    report = mt.io.validate_links(directory)
+    assert {f.code for f in report.findings} == {"key.duplicate"}
+    assert "such as image 1, Cells 1" in report.errors[1]
+    with pytest.raises(ValueError, match="Write each run to a folder of its own"):
+        mt.io.read_cellprofiler(directory)
+
+
+def test_an_object_related_to_nothing_asks_for_relateobjects(tmp_path):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    _edit(directory, "Nucleoli", lambda f: f.drop(columns="Parent_Nuclei", inplace=True))
+    (unlinked,) = [f for f in mt.io.validate_links(directory).findings if f.code == "path.unlinked"]
+    assert unlinked.fix == "Add RelateObjects (parent Cells, child Nucleoli) before the export module and re-run."
+
+
+def test_a_link_of_the_root_nothing_explains_is_an_error(tmp_path):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    (directory / "MyExpt_Experiment.csv").unlink()
+    found = mt.io.validate_links(directory, root="NucleoliChildObjects").findings
+    assert [f.severity for f in found if f.code == "link.unexplained"] == ["error"]
+
+
+@pytest.mark.parametrize(("code", "count"), [("card.subset", 1), ("link.relabel", 0)])
+def test_subsets_and_relabels_are_found_on_the_filter_export(tmp_path, code, count):
+    directory = shutil.copytree(EXPORTS / "filter_relabel", tmp_path / "filter")
+    if code == "card.subset":
+        frame = pd.read_csv(directory / "MyExpt_LargeNuclei.csv")
+        _edit(directory, "LargeNuclei", _set("Parent_Nuclei", 1, frame.loc[0, "Parent_Nuclei"]))
+    found = [f for f in mt.io.validate_links(directory).findings if f.code == code]
+    assert len(found) == 1
+    assert found[0].count == count
+
+
+def test_a_filter_that_keeps_the_removed_objects_links_them_and_the_relabelled_ones():
+    """With "Keep removed objects as a separate set?" CellProfiler 4.2.8 writes the Parent_ column of both."""
+    tables = mt.io.read_cellprofiler_csv(EXPORTS / "filter_keep_removed")
+    assert tables["SmallNuclei"].uns["mantispy"]["links"] == {"Nuclei": "subset"}
+    assert tables["LargeCells"].uns["mantispy"]["links"] == {"Cells": "subset", "LargeNuclei": "compartment"}
+    adata = mt.io.read_cellprofiler(EXPORTS / "filter_keep_removed", root="Nuclei")
+    assert adata.obs["Metadata_SmallNucleiObjectNumber"].notna().sum() == 1
+
+
+def test_the_readers_raise_every_error_at_once(tmp_path):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    _edit(directory, "Nucleoli", _set("Parent_Nuclei", 0, 99))
+    _edit(directory, "Cytoplasm", _set("Parent_Cells", 1, 1))
+    for read in (mt.io.read_cellprofiler_csv, mt.io.read_cellprofiler):
+        with pytest.raises(ValueError, match=r"problems with the links") as raised:
+            read(directory)
+        assert "Nuclei objects the Nuclei table lacks" in str(raised.value)
+        assert "more than one Cytoplasm" in str(raised.value)
+
+
+def test_after_an_export_with_an_error_the_others_are_only_checked(tmp_path, monkeypatch):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2), _site(tmp_path, "s3", site=3)]
+    _edit(sites[0], "Nucleoli", _set("Parent_Nuclei", 0, 99))
+    _edit(sites[2], "Cytoplasm", _set("Parent_Cells", 1, 1))
+    built = []
+    table = _cellprofiler._table
+    monkeypatch.setattr(
+        _cellprofiler, "_table", lambda frame, name, *a, **k: built.append(name) or table(frame, name, *a, **k)
+    )
+    with pytest.raises(ValueError, match=r"2 problems with the links") as raised:
+        mt.io.read_cellprofiler(sites)
+    assert str(raised.value).count("s1: ") == 1 and str(raised.value).count("s3: ") == 1
+    assert not built
+
+
+def test_rows_that_differ_from_the_image_counts_warn_and_raise_under_strict(tmp_path, caplog):
+    """The fixtures are slices that keep the image table's counts of the whole export."""
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.io.read_cellprofiler(EXPORTS / "translocation")
+    assert caplog.text.count("the rows of Cells in 2 of 2, Cytoplasm in 2 of 2, Nuclei in 2 of 2 image(s)") == 1
+    with pytest.raises(ValueError, match="Count_ columns.*Pass strict=False"):
+        mt.io.read_cellprofiler(EXPORTS / "translocation", strict=True)
+    report = mt.io.validate_links(EXPORTS / "translocation", strict=True)
+    assert {(f.code, f.severity) for f in report.findings} == {("ref.count_mismatch", "error")}
+    assert not [message for message in report.errors if "strict" in message]
+    directory = _with_sliced_counts(shutil.copytree(EXPORTS / "translocation", tmp_path / "t"), "MyExpt_Image.csv")
+    assert mt.io.read_cellprofiler(directory, strict=True).n_obs == 20
+
+
+def test_a_table_one_export_of_a_list_lacks_is_a_warning_naming_the_export(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    for table in ("MyExpt_Nucleoli.csv", "MyExpt_NucleoliChildObjects.csv"):
+        (sites[1] / table).unlink()
+    report = mt.io.validate_links(sites)
+    (missing,) = [f for f in report.findings if f.code == "ref.missing_table" and f.objects[0] == "Nucleoli"]
+    assert (missing.severity, missing.source) == ("warning", str(sites[1]))
+    assert missing.message.startswith("s2: ")
+
+
+def test_tables_in_memory_are_checked_without_their_counts(beginner, caplog):
+    """A table filtered after reading no longer matches the counts CellProfiler wrote."""
+    report = mt.io.validate_links(beginner)
+    assert report.ok
+    assert not report.findings
+    assert report.graph.links["Nucleoli"] == {"Nuclei": "aggregate"}
+    tables = dict(beginner)
+    nucleoli = tables["Nucleoli"]
+    tables["Nucleoli"] = nucleoli[::2].copy()
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.tl.aggregate_objects(tables, root="Nuclei", func="count")
+    assert not caplog.records
+
+
+def test_the_relationship_table_says_what_a_link_means_without_the_pipeline(tmp_path):
+    directory = shutil.copytree(EXPORTS / "beginner", tmp_path / "beginner")
+    (directory / "MyExpt_Experiment.csv").unlink()
+    _edit(directory, "Nucleoli", lambda f: f.drop(columns=[c for c in f if c.startswith("Distance_")], inplace=True))
+    _edit(directory, "Nuclei", lambda f: f.drop(columns=[c for c in f if c.startswith("Mean_Nucleoli_")], inplace=True))
+    assert "Nucleoli" not in mt.io.validate_links(directory).graph.links
+    pd.DataFrame(
+        [["RelateObjects", 15, "Parent", "Nuclei", 1, 1, "Nucleoli", 1, 1]],
+        columns=[
+            "Module",
+            "Module Number",
+            "Relationship",
+            "First Object Name",
+            "First Image Number",
+            "First Object Number",
+            "Second Object Name",
+            "Second Image Number",
+            "Second Object Number",
+        ],
+    ).to_csv(directory / "MyExpt_Object relationships.csv", index=False)
+    assert mt.io.validate_links(directory).graph.links["Nucleoli"] == {"Nuclei": "aggregate"}
+
+
+@pytest.mark.parametrize("source", ["advanced_db.db", "beginner_db_single.db", "beginner_db_view.db"])
+def test_the_relationship_table_and_the_pipeline_agree(tmp_path, source):
+    path = Path(shutil.copy(SQLITE / source, tmp_path / source))
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT count(*) FROM Per_RelationshipTypes").fetchone()[0]
+    with_table = mt.io.validate_links(path).graph.links
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP VIEW IF EXISTS Per_RelationshipsView")
+        connection.execute("DROP TABLE Per_Relationships")
+        connection.execute("DROP TABLE Per_RelationshipTypes")
+    assert mt.io.validate_links(path).graph.links == with_table
+
+
+def test_the_check_reads_the_key_columns_of_an_object_whose_names_exportodatabase_shortened(tmp_path):
+    """ExportToDatabase shortens column names to 64 characters, Parent_ and Children_ among them."""
+    from mantispy.io._cp_export import _shorten
+
+    long = "NucleoliChildObjectsKeptTogetherWithTheNucleusThey"
+    path = Path(shutil.copy(SQLITE / "beginner_db_view.db", tmp_path / "long.db"))
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP VIEW Per_Object")
+        renames = {
+            "Per_NucleoliChildObjects": [
+                c for (c,) in connection.execute("SELECT name FROM pragma_table_info('Per_NucleoliChildObjects')")
+            ],
+            "Per_Nucleoli": ["Nucleoli_Children_NucleoliChildObjects_Count"],
+            "Per_Image": ["Image_Count_NucleoliChildObjects"],
+        }
+        for table, columns in renames.items():
+            for column in columns:
+                if "NucleoliChildObjects" in column:
+                    new = _shorten(column.replace("NucleoliChildObjects", long), 64)
+                    connection.execute(f'ALTER TABLE {table} RENAME COLUMN "{column}" TO "{new}"')
+        connection.execute(f"ALTER TABLE Per_NucleoliChildObjects RENAME TO Per_{long}")
+        connection.execute(
+            "UPDATE Per_Experiment SET Pipeline_Pipeline = replace(Pipeline_Pipeline, 'NucleoliChildObjects', ?)",
+            (long,),
+        )
+    tables = mt.io.read_cellprofiler_sqlite(path)
+    assert tables["Nucleoli"].uns["mantispy"]["links"] == {"Nuclei": "aggregate"}
+    report = mt.io.validate_links(path, root=None)
+    assert report.graph.links[long] == {"Nucleoli": "carrier"}
+    assert not [f for f in report.findings if f.code == "card.children_count"]
+
+
+@pytest.mark.parametrize("source", ["advanced", "sqlite/advanced_db.db", "beginner_combined"])
+def test_the_check_of_a_path_reads_only_the_key_columns(monkeypatch, source):
+    read: list[str] = []
+    real_csv, real_sql = pd.read_csv, pd.read_sql_query
+
+    def read_csv(*args, **kwargs):
+        frame = real_csv(*args, **kwargs)
+        read.extend(map(str, frame.columns))
+        return frame
+
+    def read_sql(query, *args, **kwargs):
+        frame = real_sql(query, *args, **kwargs)
+        read.extend(map(str, frame.columns))
+        return frame
+
+    monkeypatch.setattr(pd, "read_csv", read_csv)
+    monkeypatch.setattr(pd, "read_sql_query", read_sql)
+    mt.io.validate_links(EXPORTS / source)
+    assert read
+    assert not [c for c in read if "AreaShape" in c or "Intensity" in c]

@@ -25,9 +25,14 @@ Read CellProfiler exports, profiles, plates and JUMP data into `AnnData` or `Spa
    io.from_dataframe
    io.from_embedding
    io.validate
+   io.validate_links
 ```
 
 ```{eval-rst}
 .. autoclass:: mantispy._core.schema.ValidationReport
     :members:
+
+.. autoclass:: mantispy._core.schema.Finding
+
+.. autoclass:: mantispy._core.schema.LinkGraph
 ```

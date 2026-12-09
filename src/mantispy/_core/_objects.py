@@ -1,14 +1,16 @@
 """CellProfiler's per-object tables: their columns, what the links between them mean, and their roll-up into one row per root object.
 
 Every export carries the pipeline that wrote it (``Experiment.csv`` or ``Per_Experiment``), and the module that identified an object says what its link to the parent means.
+An export that holds CellProfiler's own relationship table (``Object relationships.csv`` or ``Per_RelationshipTypes``) names that module for each link it records.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import cache
 from typing import Any
 
 import anndata as ad
@@ -27,15 +29,19 @@ from mantispy._core.schema import stamp
 KEYS = ("ImageNumber", "ObjectNumber")
 
 
+def prefixed(columns: Iterable[str], obj: str) -> list[str]:
+    """An object's column names prefixed with its name, leaving the join keys and metadata alone."""
+    return [c if c in KEYS or c.startswith((f"{obj}_", "Metadata_")) else f"{obj}_{c}" for c in columns]
+
+
 def prefix_columns(frame: pd.DataFrame, obj: str) -> pd.DataFrame:
     """Prefix an object's columns with its name, leaving the join keys and metadata alone."""
-    keep = (f"{obj}_", "Metadata_")
-    return frame.rename(columns={c: c if c in KEYS or c.startswith(keep) else f"{obj}_{c}" for c in frame.columns})
+    return frame.set_axis(prefixed(frame.columns, obj), axis=1)
 
 
 #: What a link from a child table to a parent object means.
-#: ``compartment``: one child per parent, a region of the same cell (IdentifySecondaryObjects, IdentifyTertiaryObjects, ExpandOrShrinkObjects).
-#: ``subset``: the child is one of the parent's objects, kept by FilterObjects or MaskObjects.
+#: ``compartment``: one child per parent, a region of the same cell (IdentifySecondaryObjects, IdentifyTertiaryObjects, ExpandOrShrinkObjects, and the modules that dilate, erode, fill or shrink objects).
+#: ``subset``: the child is one of the parent's objects, kept by FilterObjects, MaskObjects, EditObjectsManually or ClassifyObjects.
 #: ``aggregate``: many children per parent, related by RelateObjects.
 #: ``carrier``: a copy of an object that holds only its link (ResizeObjects, RelateObjects' saved children, the measurement-free input of a filter).
 LINK_KINDS = ("compartment", "subset", "aggregate", "carrier")
@@ -49,6 +55,12 @@ _MODULES = {
         "compartment",
     ),
     "ExpandOrShrinkObjects": ("Name the output objects", ("Select the input objects",), "compartment"),
+    **dict.fromkeys(
+        ("DilateObjects", "ErodeObjects", "FillObjects", "ShrinkToObjectCenters"),
+        ("Name the output object", ("Select the input object",), "compartment"),
+    ),
+    "EditObjectsManually": ("Name the edited objects", ("Select the objects to be edited",), "subset"),
+    "ClassifyObjects": ("Name the output objects", ("Select the object name",), "subset"),
     "RelateObjects": ("Child objects", ("Parent objects",), "aggregate"),
     "FilterObjects": ("Name the output objects", ("Select the objects to filter",), "subset"),
     "MaskObjects": ("Name the masked objects", ("Select objects to be masked",), "subset"),
@@ -82,11 +94,15 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
         for key, value in pairs:
             settings.setdefault(key, value)
         module = header.group(1)
+        # ClassifyObjects makes objects only of the classes it is asked to save, one setting each.
+        if module == "ClassifyObjects" and settings.get("Save classes as new object sets?") != "Yes":
+            continue
         child_key, parent_keys, kind = _MODULES[module]
-        child = settings.get(child_key)
+        children = [value for key, value in pairs if key == child_key]
+        child = children[0] if children else None
         for parent in (settings.get(key) for key in parent_keys):
-            if child and parent and parent != "None":
-                links[(child, parent)] = kind
+            if parent and parent != "None":
+                links |= dict.fromkeys(((name, parent) for name in children if name), kind)
         if (
             module == "RelateObjects"
             and settings.get("Do you want to save the children with parents as a new object set?") == "Yes"
@@ -98,12 +114,32 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
             if primary and new and child:
                 links[(new, primary)] = "subset"
                 links[(child, new)] = "compartment"
-        # FilterObjects relabels each additional object with the objects it keeps.
+        # FilterObjects relabels each additional object with the objects it keeps, and can keep the others too.
         if module == "FilterObjects":
             for source, target in _relabels(pairs):
                 links[(target, source)] = "subset"
                 if child:
                     links[(target, child)] = "compartment"
+            removed, parent = settings.get("Name the objects removed by the filter"), settings.get(parent_keys[0])
+            if settings.get("Keep removed objects as a separate set?") == "Yes" and removed and parent:
+                links[(removed, parent)] = "subset"
+    return links
+
+
+def relationship_links(rows: Iterable[Sequence[Any]], pipeline: str | None) -> dict[tuple[str, str], str]:
+    """The ``(child, parent)`` links CellProfiler's relationship table records, and the kind of each, as :func:`pipeline_links` gives it.
+
+    Args:
+        rows: ``(module, relationship, first object, second object)``, the module by name, or by number as a database records it, which `pipeline` names.
+        pipeline: The pipeline text, if the export holds it.
+    """
+    names = {number: module for module, number, _ in _HEADER_RE.findall(pipeline or "")}
+    links: dict[tuple[str, str], str] = {}
+    for module, relationship, first, second in rows:
+        name = names.get(str(module), str(module))
+        # "Removed" relates the smaller objects IdentifyTertiaryObjects removed to the region it made of them.
+        if relationship in ("Parent", "Removed") and name in _MODULES and first != second:
+            links[(str(second), str(first))] = _MODULES[name][2]
     return links
 
 
@@ -117,7 +153,8 @@ def _relabels(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
 def relabelled(text: str) -> dict[str, str]:
     """The objects FilterObjects relabelled in a pipeline, each with the filtered objects it kept.
 
-    CellProfiler writes no ``Parent_`` column for a relabelled object, but its object k is the one around kept object k.
+    A relabelled object k is the one around kept object k, and it has no ``Parent_`` column of them.
+    CellProfiler 4.2.8 writes it no ``Parent_`` column at all when the module does not keep the removed objects, as an operator-precedence slip in ``FilterObjects.get_measurement_columns`` drops it; when it keeps them, the column names the object relabelled.
     """
     found: dict[str, str] = {}
     for block in _MODULE_RE.split(text):
@@ -146,6 +183,8 @@ def classify(
     pipeline: str | None,
     counts: pd.DataFrame,
     relations: Mapping[str, Mapping[str, str]] | None,
+    columns: Mapping[str, Sequence[str]] | None = None,
+    relationships: Iterable[Sequence[Any]] = (),
 ) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], str]]:
     """The kind of every ``Parent_`` link of every table, keyed by child and then by parent.
 
@@ -155,29 +194,27 @@ def classify(
         pipeline: The pipeline text, if the export holds it.
         counts: The image table, whose ``Count_<Object>`` columns the classification without a pipeline compares.
         relations: Kinds given by the user, which override any other source.
+        columns: Every column name of each table, when `tables` holds only some of them.
+        relationships: The rows of CellProfiler's relationship table, as :func:`relationship_links` reads them, which the pipeline only fills in.
 
     Returns:
-        For each table, its parent objects and the kind of the link to each; and the ``(child, parent)`` links neither the pipeline nor a name rule classifies, with the kind the tables suggest for each.
+        For each table, its parent objects and the kind of the link to each, ``"split"`` for a link SplitOrMergeObjects made; and the ``(child, parent)`` links neither the pipeline nor a name rule classifies, with the kind the tables suggest for each.
 
     Raises:
-        ValueError: A link was made by SplitOrMergeObjects, or a kind in `relations` is unknown.
+        ValueError: A kind in `relations` is unknown.
     """
     check_relations(relations)
-    from_pipeline = pipeline_links(pipeline) if pipeline else {}
+    names = columns or {name: list(frame.columns) for name, frame in tables.items()}
+    known = (pipeline_links(pipeline) if pipeline else {}) | relationship_links(relationships, pipeline)
     given = {(child, parent): kind for child, parents in (relations or {}).items() for parent, kind in parents.items()}
     links: dict[str, dict[str, str]] = {}
     unexplained: dict[tuple[str, str], str] = {}
     for child, frame in tables.items():
         links[child] = {}
         for parent in (column.removeprefix("Parent_") for column in frame.columns if column.startswith("Parent_")):
-            kind = given.get((child, parent)) or from_pipeline.get((child, parent))
+            kind = given.get((child, parent)) or known.get((child, parent))
             if kind is None:
-                kind = _by_name(child, parent, tables, counts)
-            if kind == "split":
-                raise ValueError(
-                    f"{child} was made from {parent} by SplitOrMergeObjects, whose objects need not match any one "
-                    f"{parent}; pass relations={{{child!r}: {{{parent!r}: ...}}}} to say how to read the link"
-                )
+                kind = _by_name(child, parent, names, counts)
             if kind == "subset" and not measured.get(parent, True):
                 kind = "carrier"
             if kind is None:
@@ -199,24 +236,10 @@ def _likely(child: str, parent: str, tables: Mapping[str, pd.DataFrame], measure
     return "aggregate" if linked.duplicated().any() else "compartment"
 
 
-def unexplained_message(unexplained: Mapping[tuple[str, str], str], pipeline: bool) -> str:
-    """What the links in `unexplained` lack, and the ``relations=`` that reads them as the tables suggest."""
-    names = ", ".join(f"{child} -> {parent}" for child, parent in sorted(unexplained))
-    suggested: dict[str, dict[str, str]] = {}
-    for (child, parent), kind in sorted(unexplained.items()):
-        suggested.setdefault(child, {})[parent] = kind
-    source = "the pipeline does not make them" if pipeline else "the export holds no pipeline"
-    return (
-        f"cannot tell what the link(s) {names} mean, as {source}; pass relations={suggested} if the pipeline made "
-        f"them so (the kinds are {', '.join(LINK_KINDS)})"
-    )
-
-
-def _by_name(child: str, parent: str, tables: Mapping[str, pd.DataFrame], counts: pd.DataFrame) -> str | None:
+def _by_name(child: str, parent: str, names: Mapping[str, Sequence[str]], counts: pd.DataFrame) -> str | None:
     """The kind of a link the pipeline does not explain, when the column names or the counts leave no doubt."""
-    columns = tables[child].columns
-    if any(c.startswith("Distance_") and c.endswith(f"_{parent}") for c in columns) or (
-        parent in tables and any(c.startswith(f"Mean_{child}_") for c in tables[parent].columns)
+    if any(c.startswith("Distance_") and c.endswith(f"_{parent}") for c in names[child]) or (
+        parent in names and any(c.startswith(f"Mean_{child}_") for c in names[parent])
     ):
         return "aggregate"
     pair = (f"Count_{child}", f"Count_{parent}")
@@ -244,6 +267,21 @@ def link_edges(links: Mapping[str, Mapping[str, str]]) -> Sequence[tuple[str, st
     A carrier is a copy of its object, so where both ends are kept its link joins them one to one, as a subset does.
     """
     return sorted((child, parent, kind) for child, parents in links.items() for parent, kind in parents.items())
+
+
+def recorded_links(
+    tables: Mapping[str, AnnData], relations: Mapping[str, Mapping[str, str]] | None
+) -> dict[str, dict[str, str]]:
+    """The links each table records in ``uns["mantispy"]["links"]``, with `relations` over them.
+
+    Raises:
+        ValueError: A kind in `relations` is unknown.
+    """
+    check_relations(relations)
+    links = {name: dict(t.uns.get("mantispy", {}).get("links", {})) for name, t in tables.items()}
+    for child, parents in (relations or {}).items():
+        links.setdefault(child, {}).update(parents)
+    return links
 
 
 class ChannelFilter:
@@ -278,63 +316,27 @@ class ChannelFilter:
 
 @dataclass
 class Omissions:
-    """What a read left out, gathered over its objects and logged once, one warning line per kind."""
+    """What a roll-up left out, gathered over its exports and logged once.
 
-    #: The root of the profile, or None for the per-object readers.
+    The problems of the links themselves are findings of :func:`mantispy._core._links.check`, not omissions.
+    """
+
+    #: The root of the profile.
     root: str | None
-    #: Links nothing classifies, with the kind the tables suggest for each.
-    unexplained: dict[tuple[str, str], str] = field(default_factory=dict)
-    #: Whether the export held its pipeline, which the message about `unexplained` says.
-    pipeline: bool = True
     #: Objects of which one root has several, left out without ``func=``.
     several: set[str] = field(default_factory=set)
-    #: Objects with no link to the root.
-    unlinked: set[str] = field(default_factory=set)
-    #: Per object, how many of its rows link to no root, and how many it has.
-    orphans: dict[str, list[int]] = field(default_factory=dict)
-    #: Per compartment, how many roots have none.
-    missing: dict[str, int] = field(default_factory=dict)
     #: Whether a child rolled up held the ``score=`` column.
     scored: bool = False
 
-    def add_orphans(self, name: str, left_out: int, total: int) -> None:
-        """Count `left_out` of `total` rows of `name` that link to no root."""
-        counts = self.orphans.setdefault(name, [0, 0])
-        counts[0] += left_out
-        counts[1] += total
-
     def log(self) -> None:
         """Log what was left out, at warning level."""
-        log = get_logger()
-        if self.unexplained:
-            log.warning(
-                "left out %s: %s",
-                sorted({child for child, _ in self.unexplained}),
-                unexplained_message(self.unexplained, self.pipeline),
-            )
         if self.several:
-            log.warning(
+            get_logger().warning(
                 "left out %s, of which one %s can have several; pass func= (for example func=('count', 'mean')) to "
                 "roll them into it",
                 sorted(self.several),
                 self.root,
             )
-        if self.unlinked:
-            log.warning(
-                "left out %s, which are not linked to %s; their counts per image are in uns['mantispy']['image_table']",
-                sorted(self.unlinked),
-                self.root,
-            )
-        clauses = []
-        if orphans := [f"{left} of {total} {name}" for name, (left, total) in sorted(self.orphans.items()) if left]:
-            clauses.append(f"left out {', '.join(orphans)} object(s), which link to no {self.root}")
-        clauses += [
-            f"{count} {self.root} object(s) have no {name} and get NaN for its features"
-            for name, count in sorted(self.missing.items())
-            if count
-        ]
-        if clauses:
-            log.warning("%s; the per-object readers keep every row", "; ".join(clauses))
 
 
 #: The statistics a child's features are rolled into its root with; ``count`` is the number of children.
@@ -388,99 +390,127 @@ def _take(values: np.ndarray, rows: np.ndarray) -> np.ndarray:
     return np.where(rows >= 0, values[np.clip(rows, 0, None)] if len(values) else -1, -1)
 
 
-def _check_one_to_one(up: np.ndarray, child: str, parent: str) -> None:
-    """Refuse a link of `child` to `parent` that is not one to one, `up` giving the parent row of each child row.
-
-    Raises:
-        ValueError: A parent has more than one child.
-    """
-    _, counts = np.unique(up[up >= 0], return_counts=True)
-    if (several := int((counts > 1).sum())) > 0:
-        raise ValueError(
-            f"{child} is linked to {parent} one to one, but {several} {parent} object(s) have more than one {child}. "
-            f"Pass relations={{{child!r}: {{{parent!r}: 'aggregate'}}}} to summarise them instead."
-        )
-
-
-def _unique_children(up: np.ndarray, n_parents: int, child: str, parent: str) -> np.ndarray:
-    """For each parent row, the one child row that links to it, or -1.
-
-    Raises:
-        ValueError: A parent has more than one such child.
-    """
-    _check_one_to_one(up, child, parent)
+def _unique_children(up: np.ndarray, n_parents: int) -> np.ndarray:
+    """For each parent row, the child row that links to it, or -1; the last one where several do, which the checks refuse."""
     linked = up >= 0
     children = np.full(n_parents, -1)
     children[up[linked]] = np.flatnonzero(linked)
     return children
 
 
-def _resolve(
-    tables: Mapping[str, AnnData], root: str, edges: Sequence[tuple[str, str, str]]
-) -> dict[str, tuple[str, np.ndarray, bool, bool]]:
-    """How each object reaches `root` along the links.
+def obs_keys(tables: Mapping[str, AnnData]) -> dict[str, pd.DataFrame]:
+    """The key columns of each table as CellProfiler names them, read back from ``obs``.
+
+    ``ImageNumber`` holds ``Metadata_ImageID``, and ``Parent_<Object>`` the link to each other table.
+    """
+    keys = {}
+    for name, table in tables.items():
+        obs = as_frame(table.obs)
+        columns: dict[str, Any] = {
+            "ImageNumber": obs["Metadata_ImageID"].astype(str).to_numpy(),
+            "ObjectNumber": obs["Metadata_ObjectNumber"].to_numpy(),
+        }
+        for parent in tables:
+            if parent != name and (column := f"Metadata_{parent}ObjectNumber") in obs:
+                columns[f"Parent_{parent}"] = obs[column].to_numpy()
+        for column in obs.columns:
+            if column.startswith(f"{name}_Children_") and column.endswith("_Count"):
+                columns[column.removeprefix(f"{name}_")] = obs[column].to_numpy()
+        keys[name] = pd.DataFrame(columns)
+    return keys
+
+
+def parent_rows(keys: Mapping[str, pd.DataFrame], child: str, parent: str) -> np.ndarray:
+    """The row of `parent` each row of `child` links to, or -1, `keys` holding the key columns of each table."""
+    frame, other = keys[child], keys[parent]
+    index = pd.MultiIndex.from_arrays([other["ImageNumber"].to_numpy(), other["ObjectNumber"].to_numpy()])
+    numbers = frame[f"Parent_{parent}"].fillna(0).to_numpy()
+    return index.get_indexer(pd.MultiIndex.from_arrays([frame["ImageNumber"].to_numpy(), numbers]))
+
+
+#: How an object reaches the root: ``("join", rows, one_to_one, compartment)`` or ``("aggregate", rows, False, False)``.
+State = tuple[str, np.ndarray, bool, bool]
+
+
+def _pairs(state: State, n_rows: int) -> tuple[np.ndarray, np.ndarray]:
+    """The ``(root row, object row)`` pairs of `state`, encoded as one integer each, and their object rows."""
+    how, rows, *_ = state
+    if how == "join":
+        roots = np.flatnonzero(rows >= 0)
+        objects = rows[roots]
+    else:
+        objects = np.flatnonzero(rows >= 0)
+        roots = rows[objects]
+    return roots.astype(np.int64) * max(n_rows, 1) + objects, objects
+
+
+def resolve(
+    keys: Mapping[str, pd.DataFrame],
+    root: str,
+    links: Mapping[str, Mapping[str, str]],
+    skipped: Collection[str] = (),
+    conflicts: dict[str, np.ndarray] | None = None,
+) -> dict[str, State]:
+    """How each object reaches `root` along the links between the tables of `keys`, none of them a carrier in `skipped`.
 
     ``("join", rows, one_to_one, compartment)`` gives each root row its row of the object (or -1), with whether no root row shares that row and whether every link on the way is a compartment; ``("aggregate", rows, False, False)`` gives each row of the object its root row (or -1).
+    The first path found decides. With `conflicts`, every other path is followed too, and the rows of each object two paths give different root rows are added to it.
     """
-    keys = {
-        name: pd.MultiIndex.from_arrays(
-            [
-                as_frame(t.obs)["Metadata_ImageID"].astype(str).to_numpy(),
-                as_frame(t.obs)["Metadata_ObjectNumber"].to_numpy(),
-            ]
-        )
-        for name, t in tables.items()
-    }
+    parents = cache(lambda child, parent: parent_rows(keys, child, parent))
+    present = keys.keys() - set(skipped)
+    edges = [(child, parent, kind) for child, parent, kind in link_edges(links) if {child, parent} <= present]
 
-    def parents(child: str, parent: str) -> np.ndarray:
-        obs = as_frame(tables[child].obs)
-        numbers = obs[f"Metadata_{parent}ObjectNumber"].fillna(0).to_numpy()
-        rows = keys[parent].get_indexer(
-            pd.MultiIndex.from_arrays([obs["Metadata_ImageID"].astype(str).to_numpy(), numbers])
-        )
-        if (missing := int(((rows < 0) & (numbers > 0)).sum())) > 0:
-            raise ValueError(f"{missing} {child} object(s) link to a {parent} object number that is not in its table")
-        return rows
+    def down(state: State, child: str, current: str, kind: str) -> State | None:
+        how, rows, one_to_one, compartment = state
+        up = parents(child, current)
+        if how == "aggregate":
+            return "aggregate", _take(rows, up), False, False
+        if kind != "aggregate":
+            children = _take(_unique_children(up, len(keys[current])), rows)
+            return "join", children, one_to_one, compartment and kind == "compartment"
+        if not one_to_one:
+            return None
+        inverse = np.full(len(keys[current]), -1)
+        inverse[rows[rows >= 0]] = np.flatnonzero(rows >= 0)
+        return "aggregate", _take(inverse, up), False, False
 
-    state = {root: ("join", np.arange(tables[root].n_obs), True, True)}
+    def up_to(state: State, current: str, parent: str, kind: str) -> State | None:
+        how, rows, one_to_one, compartment = state
+        up = parents(current, parent)
+        if how == "join":
+            return "join", _take(up, rows), one_to_one and kind != "aggregate", compartment and kind == "compartment"
+        if kind == "aggregate":
+            return None
+        return "aggregate", _take(rows, _unique_children(up, len(keys[parent]))), False, False
+
+    state: dict[str, State] = {root: ("join", np.arange(len(keys[root])), True, True)}
     queue = [root]
     while queue:
         current = queue.pop(0)
-        how, rows, one_to_one, compartment = state[current]
-        n_current = tables[current].n_obs
         for child, parent, kind in edges:
-            if parent == current and child not in state:
-                up = parents(child, current)
-                if how == "aggregate":
-                    state[child] = ("aggregate", _take(rows, up), False, False)
-                elif kind != "aggregate":
-                    children = _take(_unique_children(up, n_current, child, current), rows)
-                    state[child] = ("join", children, one_to_one, compartment and kind == "compartment")
-                elif one_to_one:
-                    inverse = np.full(n_current, -1)
-                    inverse[rows[rows >= 0]] = np.flatnonzero(rows >= 0)
-                    state[child] = ("aggregate", _take(inverse, up), False, False)
-                else:
-                    continue
-                queue.append(child)
-            elif child == current and parent not in state:
-                up = parents(current, parent)
-                if how == "join":
-                    if kind != "aggregate":
-                        _check_one_to_one(up, current, parent)
-                    joined = _take(up, rows)
-                    state[parent] = (
-                        "join",
-                        joined,
-                        one_to_one and kind != "aggregate",
-                        compartment and kind == "compartment",
-                    )
-                elif kind != "aggregate":
-                    unique = _unique_children(up, tables[parent].n_obs, current, parent)
-                    state[parent] = ("aggregate", _take(rows, unique), False, False)
-                else:
-                    continue
-                queue.append(parent)
+            if child == parent or current not in (child, parent):
+                continue
+            other = child if parent == current else parent
+            if other in state and conflicts is None:
+                continue
+            if parent == current:
+                candidate = down(state[current], child, current, kind)
+            else:
+                candidate = up_to(state[current], current, parent, kind)
+            if candidate is None:
+                continue
+            if other not in state:
+                state[other] = candidate
+                queue.append(other)
+            elif conflicts is not None:
+                n_rows = len(keys[other])
+                first, first_rows = _pairs(state[other], n_rows)
+                second, second_rows = _pairs(candidate, n_rows)
+                differ = np.intersect1d(
+                    np.intersect1d(first_rows, second_rows), np.setxor1d(first, second) % max(n_rows, 1)
+                )
+                if len(differ):
+                    conflicts[other] = np.union1d(conflicts.get(other, differ), differ)
     return state
 
 
@@ -577,39 +607,31 @@ def combine(
     *,
     func: Sequence[str] | None,
     relations: Mapping[str, Mapping[str, str]] | None = None,
-    strict: bool = False,
     omissions: Omissions | None = None,
     score: str | None = None,
     exclude: ChannelFilter | None = None,
 ) -> AnnData:
     """One table per `root` object: compartments and ancestors joined, and children rolled up with `func` when it is given.
 
+    The links are trusted: the caller has checked them with :func:`mantispy._core._links.check_tables` or as the readers do.
     What is left out is added to `omissions`, which the caller logs once; without it, it is logged here.
 
     Raises:
-        ValueError: `strict` is set and a compartment row has no root or a root has no compartment, or as :func:`aggregate_objects`.
+        ValueError: There is no `root` table, or two result columns share a name.
+        KeyError: `score` is not a column of a child rolled into `root`.
     """
     report = Omissions(root) if omissions is None else omissions
     stats = tuple(func or ())
-    check_relations(relations)
-    links = {name: dict(t.uns.get("mantispy", {}).get("links", {})) for name, t in tables.items()}
-    for child, parents in (relations or {}).items():
-        links.setdefault(child, {}).update(parents)
+    links = recorded_links(tables, relations)
     skipped = set(carriers(links, {name: t.n_vars > 0 for name, t in tables.items()}))
     # After the carriers are known: a child left without a feature still has a count.
     if exclude is not None:
         tables = {name: exclude.apply(table) for name, table in tables.items()}
     if root not in tables:
         raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables)}")
-    edges = [
-        (child, parent, kind)
-        for child, parent, kind in link_edges(links)
-        if child in tables and parent in tables and not {child, parent} & skipped
-    ]
-    state = _resolve(tables, root, edges)
+    state = resolve(obs_keys(tables), root, links, skipped)
     joined = sorted(name for name, (how, *_) in state.items() if how == "join" and name != root)
     children = sorted(name for name, (how, *_) in state.items() if how == "aggregate")
-    report.unlinked |= set(tables) - set(state) - skipped
     if children and func is None:
         report.several |= set(children)
         children = []
@@ -621,19 +643,8 @@ def combine(
     variables: list[pd.DataFrame] = [as_frame(base.var)]
     gathered: dict[str, Any] = {}
     for name in joined:
-        _, rows, _, compartment = state[name]
+        _, rows, *_ = state[name]
         table = tables[name]
-        # A subset leaves out the objects it filtered by design, so only a compartment counts its orphans.
-        if compartment:
-            orphans = table.n_obs - len(np.unique(rows[rows >= 0]))
-            missing = int((rows < 0).sum())
-            if strict and (orphans or missing):
-                raise ValueError(
-                    f"{orphans} {name} object(s) have no {root}, and {missing} {root} object(s) have no {name}; "
-                    "pass strict=False to leave the first out and give the second NaN for its features"
-                )
-            report.add_orphans(name, orphans, table.n_obs)
-            report.missing[name] = report.missing.get(name, 0) + missing
         blocks.append(_gather(get_matrix(table), rows))
         variables.append(as_frame(table.var))
         table_obs = as_frame(table.obs)
@@ -656,7 +667,6 @@ def combine(
         _, rows, *_ = state[name]
         table = tables[name]
         linked = rows >= 0
-        report.add_orphans(name, int((~linked).sum()), table.n_obs)
         codes = rows[linked]
         child_obs = as_frame(table.obs).loc[linked]
         scores = child_obs[score].to_numpy(dtype=np.float64) if score in child_obs else None
