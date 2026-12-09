@@ -27,8 +27,9 @@ extensions = [
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 myst_url_schemes = ("http", "https", "mailto")
-# Outputs are committed; CI's "Tutorials run" job re-executes the tutorials (-D nb_execution_mode=cache), except the ~3 GB dataset pages.
-nb_execution_excludepatterns = ["datasets/*", "case_studies/*"]
+# Outputs are committed; CI's "Tutorials run" job re-executes the tutorials (-D nb_execution_mode=cache), except the ~3 GB dataset pages
+# and the CellProfiler Advanced tutorial, which downloads a ~1 GB database.
+nb_execution_excludepatterns = ["datasets/*", "case_studies/*", "tutorials/cellprofiler/advanced.ipynb"]
 nb_execution_timeout = 900
 nb_execution_raise_on_error = True
 typehints_defaults = "braces"

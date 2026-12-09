@@ -150,6 +150,38 @@ def test_cp_beginner_export_holds_nucleoli_to_roll_up() -> None:
 
 @pytest.mark.network
 @pytest.mark.slow
+def test_cp_translocation_export_reads_one_row_per_cell() -> None:
+    """The tutorial's database keeps every object in one table; it is rehosted, so no path of the machine that ran it may be in it."""
+    import re
+
+    path = mt.ds.cp_translocation_export()
+    cells = mt.io.read_cellprofiler(path)
+    assert cells.shape == (4860, 52)
+    assert not re.search(rb"/lustre|/ictstr01|/home/|/Users/", path.read_bytes())
+
+
+@pytest.mark.network
+@pytest.mark.slow
+def test_cp_advanced_export_holds_no_local_path() -> None:
+    """The database is rehosted, so no path of the machine that ran it may be in it."""
+    import re
+    import sqlite3
+    from contextlib import closing
+
+    path = mt.ds.cp_advanced_export()
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("select count(*) from Per_Image").fetchone() == (240,)
+    # The pipeline the tutorial ships names its author's folder, /Users/pryder, and is kept as written.
+    local = re.compile(rb"/lustre|/ictstr01|/home/|/Users/(?!pryder/)")
+    tail = b""
+    with path.open("rb") as file:
+        while chunk := file.read(1 << 26):
+            assert not local.search(tail + chunk)
+            tail = chunk[-256:]
+
+
+@pytest.mark.network
+@pytest.mark.slow
 def test_jump_export_is_an_export_directory_that_reads() -> None:
     """The fixture tutorial 1 reads: a real ExportToSpreadsheet directory, untouched."""
     directory = mt.ds.jump_export()

@@ -1242,6 +1242,48 @@ def cp_beginner_export(cache_dir: str | Path | None = None) -> Path:
     return _files("cp_beginner_export", cache_dir)[0].parent
 
 
+def cp_advanced_export(cache_dir: str | Path | None = None) -> Path:
+    """The ``ExportToDatabase`` SQLite file of CellProfiler's Advanced Segmentation tutorial.
+
+    The final pipeline of the tutorial, ``BBBC022_Analysis_Final.cppipe``, run unchanged over all its image sets of U2OS cells from BBBC022, with cells, nuclei, nucleoli and mitochondria, so it is an example of reading a database and rolling objects up with ``mt.io.read_cellprofiler(path, func=...)``.
+    The pipeline ran in 8 batches of image sets, and the 8 databases it wrote are merged into one here.
+    The pipeline and images are those of the `CellProfiler tutorials <https://github.com/CellProfiler/tutorials>`__, and the images are in the public domain.
+    The database is as CellProfiler wrote it, except that the paths of the machine it ran on were removed.
+
+    Args:
+        cache_dir: Where to keep the download.
+            Defaults to :attr:`mantispy.settings.cache_dir`.
+
+    Returns:
+        The path of ``BBBC022.db``, to pass to :func:`mantispy.io.read_cellprofiler`.
+
+    References:
+        :cite:t:`Gustafsdottir_2013`, :cite:t:`Ljosa_2012`.
+    """
+    return _files("cp_advanced_export", cache_dir)[0]
+
+
+def cp_translocation_export(cache_dir: str | Path | None = None) -> Path:
+    """The ``ExportToDatabase`` SQLite file of CellProfiler's Translocation tutorial.
+
+    The final pipeline of the tutorial, ``Translocation_final.cppipe``, run unchanged over its images of FOXO1A-GFP in U2OS cells treated with a dilution series of Wortmannin (BBBC013), so it is an example of a database that holds every object in a single table.
+    The pipeline and images are those of the `CellProfiler tutorials <https://github.com/CellProfiler/tutorials>`__.
+    The images of BBBC013 are by Ilya Ravkin and are shared under CC BY 3.0, which asks that you credit him when you use them.
+    The database is as CellProfiler wrote it, except that the paths of the machine it ran on were removed.
+
+    Args:
+        cache_dir: Where to keep the download.
+            Defaults to :attr:`mantispy.settings.cache_dir`.
+
+    Returns:
+        The path of ``DefaultDB.db``, to pass to :func:`mantispy.io.read_cellprofiler`.
+
+    References:
+        :cite:t:`Ravkin_BBBC013`, :cite:t:`Ljosa_2012`.
+    """
+    return _files("cp_translocation_export", cache_dir)[0]
+
+
 def _assemble_jump_cells(cache_dir: str | Path | None = None) -> AnnData:
     """Assemble the annotated jump_cells base from the 480 raw CellProfiler tables.
 
