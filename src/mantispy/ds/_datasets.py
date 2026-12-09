@@ -1222,6 +1222,26 @@ def jump_export(cache_dir: str | Path | None = None) -> Path:
     return paths[0].parent
 
 
+def cp_beginner_export(cache_dir: str | Path | None = None) -> Path:
+    """The ``ExportToSpreadsheet`` directory of CellProfiler's Beginner Segmentation tutorial, with nucleoli.
+
+    Ten fields of view of mock-treated U2OS cells from BBBC022, whose nuclei hold one or more nucleoli, so it is an example of rolling objects up with ``mt.io.read_cellprofiler(directory, func=...)``.
+    The pipeline and images are those of the `CellProfiler tutorials <https://github.com/CellProfiler/tutorials>`__.
+    The files are as CellProfiler wrote them, except that the paths of the machine it ran on and the ``ImageSet_`` fields that encode them were removed.
+
+    Args:
+        cache_dir: Where to keep the download.
+            Defaults to :attr:`mantispy.settings.cache_dir`.
+
+    Returns:
+        The directory, to pass to :func:`mantispy.io.read_cellprofiler`.
+
+    References:
+        :cite:t:`Gustafsdottir_2013`.
+    """
+    return _files("cp_beginner_export", cache_dir)[0].parent
+
+
 def _assemble_jump_cells(cache_dir: str | Path | None = None) -> AnnData:
     """Assemble the annotated jump_cells base from the 480 raw CellProfiler tables.
 
