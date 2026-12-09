@@ -1246,6 +1246,7 @@ def cp_advanced_export(cache_dir: str | Path | None = None) -> Path:
     """The ``ExportToDatabase`` SQLite file of CellProfiler's Advanced Segmentation tutorial.
 
     The final pipeline of the tutorial, ``BBBC022_Analysis_Final.cppipe``, run unchanged over all its image sets of U2OS cells from BBBC022, with cells, nuclei, nucleoli and mitochondria, so it is an example of reading a database and rolling objects up with ``mt.io.read_cellprofiler(path, func=...)``.
+    The pipeline ran in 8 batches of image sets, and the 8 databases it wrote are merged into one here.
     The pipeline and images are those of the `CellProfiler tutorials <https://github.com/CellProfiler/tutorials>`__, and the images are in the public domain.
     The database is as CellProfiler wrote it, except that the paths of the machine it ran on were removed.
 

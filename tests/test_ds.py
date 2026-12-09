@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -162,23 +160,24 @@ def test_cp_translocation_export_reads_one_row_per_cell() -> None:
     assert not re.search(rb"/lustre|/ictstr01|/home/|/Users/", path.read_bytes())
 
 
-def test_cp_advanced_export_returns_the_database_it_fetches(tmp_path, monkeypatch) -> None:
-    """The export is a gigabyte, so the test checks what the loader asks for instead of downloading it."""
-    from mantispy.ds import _datasets
+@pytest.mark.network
+@pytest.mark.slow
+def test_cp_advanced_export_holds_no_local_path() -> None:
+    """The database is rehosted, so no path of the machine that ran it may be in it."""
+    import re
+    import sqlite3
+    from contextlib import closing
 
-    requested = []
-
-    def fetch(entry, cache_dir, base_url, select=None):
-        requested.append(entry)
-        return [Path(cache_dir) / file.name for file in entry.files]
-
-    monkeypatch.setattr(_datasets, "fetch", fetch)
-    path = mt.ds.cp_advanced_export(cache_dir=tmp_path)
-    (entry,) = requested
-    assert path == tmp_path / "cp_advanced_export" / "BBBC022.db"
-    assert [file.url for file in entry.files] == [
-        "https://exampledata.scverse.org/mantispy/cp_advanced_export/BBBC022.db"
-    ]
+    path = mt.ds.cp_advanced_export()
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("select count(*) from Per_Image").fetchone() == (240,)
+    # The pipeline the tutorial ships names its author's folder, /Users/pryder, and is kept as written.
+    local = re.compile(rb"/lustre|/ictstr01|/home/|/Users/(?!pryder/)")
+    tail = b""
+    with path.open("rb") as file:
+        while chunk := file.read(1 << 26):
+            assert not local.search(tail + chunk)
+            tail = chunk[-256:]
 
 
 @pytest.mark.network
