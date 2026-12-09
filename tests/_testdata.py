@@ -314,7 +314,9 @@ def write_cellprofiler_dir(
     else:
         cells["Parent_Nuclei"] = object_no
     if not one_to_one:
-        nuclei = pd.concat([nuclei, nuclei.iloc[[0]]], ignore_index=True)
+        nuclei = pd.concat(
+            [nuclei, nuclei.iloc[[0]].assign(ObjectNumber=nuclei["ObjectNumber"].max() + 1)], ignore_index=True
+        )
         if link_on == "child":
             cells.loc[0, "Children_Nuclei_Count"] = 2
 
