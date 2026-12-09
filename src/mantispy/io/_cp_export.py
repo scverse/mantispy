@@ -60,6 +60,7 @@ class RawExport:
         pipeline: The pipeline text the export stores, or ``None``.
         renamed_image_number: Whether an imported ``Metadata_ImageNumber`` was renamed.
         headers: Every column name of each object table, and of an ExportToSpreadsheet image table under ``"Image"``.
+        relationships: The kinds of relationship CellProfiler's relationship table records, as ``(module, relationship, first object, second object)``, the module by name or, in a database, by number.
     """
 
     image: pd.DataFrame
@@ -67,6 +68,7 @@ class RawExport:
     pipeline: str | None
     renamed_image_number: bool
     headers: dict[str, list[str]] = field(default_factory=dict)
+    relationships: list[tuple[str, str, str, str]] = field(default_factory=list)
 
 
 def export_prefix(path: Path) -> str | None:
@@ -177,6 +179,15 @@ def _pipeline_from_csv(directory: Path, prefix: str, suffix: str) -> str | None:
     return str(text) if isinstance(text, str) else None
 
 
+def _relationships_from_csv(directory: Path, prefix: str, suffix: str) -> list[tuple[str, str, str, str]]:
+    path = directory / f"{prefix}Object relationships{suffix}"
+    if not path.is_file():
+        return []
+    columns = ["Module", "Relationship", "First Object Name", "Second Object Name"]
+    frame = pd.read_csv(path, sep=_DELIMITERS[suffix], encoding=_ENCODING, usecols=columns, dtype=str)
+    return list(frame.drop_duplicates().itertuples(index=False, name=None))
+
+
 def extract_csv(
     directory: Path, files: Mapping[str, str | Path] | None = None, keep: Callable[[str], bool] | None = None
 ) -> RawExport:
@@ -219,7 +230,11 @@ def extract_csv(
     for name in list(objects):
         objects[name], hit = _imported_image_number(objects[name])
         renamed |= hit
-    return RawExport(image, objects, _pipeline_from_csv(directory, prefix, suffix), renamed, headers)
+    pipeline, relationships = (
+        _pipeline_from_csv(directory, prefix, suffix),
+        _relationships_from_csv(directory, prefix, suffix),
+    )
+    return RawExport(image, objects, pipeline, renamed, headers, relationships)
 
 
 # --- ExportToDatabase -------------------------------------------------------
@@ -288,33 +303,16 @@ def _restore(name: str, limit: int, vocabulary: frozenset[str]) -> str | None:
     return hits.pop() if len(hits) == 1 else None
 
 
-def _restore_names(frames: dict[str, pd.DataFrame], limit: int, extra: set[str]) -> None:
-    """Restore, in place, the column names ExportToDatabase shortened to `limit` characters.
+def _restored_names(columns: Mapping[str, list[str]], limit: int, extra: set[str]) -> dict[str, dict[str, str | None]]:
+    """The full name of each column ExportToDatabase may have shortened to `limit` characters, by table, or ``None`` where no single one shortens to it.
 
     A name exactly `limit` long may have been shortened; its tokens are expanded with words from every name that was not, and the expansion is kept only when CellProfiler's own shortening gives the name back.
     """
     vocabulary = set(_WORDS) | {token for name in extra for token in name.split("_")}
-    for frame in frames.values():
-        vocabulary |= {token for column in frame.columns if len(column) < limit for token in column.split("_")}
+    for names in columns.values():
+        vocabulary |= {token for column in names if len(column) < limit for token in column.split("_")}
     words = frozenset(word for word in vocabulary if word and not word.isdigit())
-    kept = []
-    for key, frame in frames.items():
-        mapping = {}
-        for column in frame.columns:
-            if len(column) == limit:
-                restored = _restore(column, limit, words)
-                if restored is None:
-                    kept.append(column)
-                else:
-                    mapping[column] = restored
-        frames[key] = frame.rename(columns=mapping)
-    if kept:
-        get_logger().warning(
-            "kept %d column name(s) ExportToDatabase shortened, such as %s, as written: no single full name "
-            "shortens to them",
-            len(kept),
-            kept[:3],
-        )
+    return {table: {c: _restore(c, limit, words) for c in names if len(c) == limit} for table, names in columns.items()}
 
 
 def _typed(frame: pd.DataFrame, declared: dict[str, str]) -> pd.DataFrame:
@@ -349,15 +347,21 @@ def _text(value: object) -> str | None:
     return None if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
 
 
+def _declared(connection: sqlite3.Connection, table: str) -> dict[str, str]:
+    """The column names of a table of the database, with the type each was declared with."""
+    return {row[1]: str(row[2]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
+
+
 def _read_sql(
-    connection: sqlite3.Connection, table: str, keep: Callable[[str], bool] | None = None
-) -> tuple[pd.DataFrame, list[str]]:
-    """A table of the database, or only the columns `keep` accepts, and every column name of it."""
-    declared = {row[1]: str(row[2]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
-    columns = [c for c in declared if keep is None or keep(c)]
+    connection: sqlite3.Connection, table: str, full: Mapping[str, str | None], keep: Callable[[str], bool] | None
+) -> pd.DataFrame:
+    """A table of the database with the `full` names of its shortened columns, or only the columns `keep` accepts by those names."""
+    declared = _declared(connection, table)
+    names = {c: name for c, name in full.items() if name}
+    columns = [c for c in declared if keep is None or keep(names.get(c, c))]
     selected = ", ".join(f'"{c}"' for c in columns) if keep is not None else "*"
     frame = pd.read_sql_query(f'SELECT {selected} FROM "{table}"', connection)
-    return _typed(frame, {c: declared[c] for c in frame.columns}), list(declared)
+    return _typed(frame, {c: declared[c] for c in frame.columns}).rename(columns=names)
 
 
 def _strip(frame: pd.DataFrame, name: str) -> pd.DataFrame:
@@ -392,26 +396,43 @@ def extract_sqlite(path: Path, keep: Callable[[str], bool] | None = None) -> Raw
         limit = _MAX_NAME
         if pipeline and (match := re.search(r"Maximum # of characters in a column name:(\d+)", pipeline)):
             limit = int(match.group(1))
+        relationships: list[tuple[str, str, str, str]] = []
+        for table in (f"{prefix}Per_RelationshipTypes", "Per_RelationshipTypes"):
+            if table in kinds:
+                query = f'SELECT module_number, relationship, object_name1, object_name2 FROM "{table}"'
+                relationships = [(str(m), str(r), str(a), str(b)) for m, r, a, b in connection.execute(query)]
+                break
 
-        declared: dict[str, list[str]] = {}
-        frames = {"Image": _read_sql(connection, f"{prefix}Per_Image", _bare(keep, ["Image"]))[0]}
-        names = _object_names(_strip(frames["Image"], "Image"))
+        # The names are restored before `keep` sees them, so that a shortened key column is read too.
+        image_columns = list(_declared(connection, f"{prefix}Per_Image"))
+        names = _object_names(pd.DataFrame(columns=image_columns).rename(columns=lambda c: c.removeprefix("Image_")))
         single = kinds.get(f"{prefix}Per_Object") == "table"
-        if single:
-            frames["Object"], declared["Object"] = _read_sql(connection, f"{prefix}Per_Object", _bare(keep, names))
-        else:
-            for name in names:
-                if kinds.get(f"{prefix}Per_{name}") == "table":
-                    frames[name], declared[name] = _read_sql(connection, f"{prefix}Per_{name}", _bare(keep, [name]))
+        owners = (
+            {"Object": names}
+            if single
+            else {name: [name] for name in names if kinds.get(f"{prefix}Per_{name}") == "table"}
+        )
+        declared = {key: list(_declared(connection, f"{prefix}Per_{key}")) for key in owners}
+        channels = {
+            re.sub(r"^Image_(FileName|PathName|URL)_", "", column)
+            for column in image_columns
+            if re.match(r"Image_(FileName|PathName|URL)_", column)
+        }
+        full = _restored_names({"Image": image_columns, **declared}, limit, set(names) | channels)
+        frames = {
+            key: _read_sql(connection, f"{prefix}Per_{key}", full[key], _bare(keep, objects))
+            for key, objects in {"Image": ["Image"], **owners}.items()
+        }
     finally:
         connection.close()
 
-    channels = {
-        re.sub(r"^Image_(FileName|PathName|URL)_", "", column)
-        for column in frames["Image"].columns
-        if re.match(r"Image_(FileName|PathName|URL)_", column)
-    }
-    _restore_names(frames, limit, set(names) | channels)
+    if shortened := [c for key, frame in frames.items() for c in frame.columns if c in full[key] and not full[key][c]]:
+        get_logger().warning(
+            "kept %d column name(s) ExportToDatabase shortened, such as %s, as written: no single full name "
+            "shortens to them",
+            len(shortened),
+            shortened[:3],
+        )
     image, renamed = _imported_image_number(_strip(frames.pop("Image"), "Image"))
     if single:
         wide = frames.pop("Object")
@@ -430,10 +451,11 @@ def extract_sqlite(path: Path, keep: Callable[[str], bool] | None = None) -> Raw
         frame = _with_object_number(_strip(frame, name))
         objects[name], hit = _imported_image_number(_integers(frame))
         renamed |= hit
-    combined = declared.pop("Object", [])
-    declared |= {name: [c for c in combined if c.startswith(f"{name}_")] for name in objects if name not in declared}
-    headers = {name: [c.removeprefix(f"{name}_") for c in columns] for name, columns in declared.items()}
-    return RawExport(image, objects, pipeline, renamed, headers)
+    restored = {key: [full[key].get(c) or c for c in columns] for key, columns in declared.items()}
+    combined = restored.pop("Object", [])
+    restored |= {name: [c for c in combined if c.startswith(f"{name}_")] for name in objects if name not in restored}
+    headers = {name: [c.removeprefix(f"{name}_") for c in columns] for name, columns in restored.items()}
+    return RawExport(image, objects, pipeline, renamed, headers, relationships)
 
 
 def _bare(keep: Callable[[str], bool] | None, names: list[str]) -> Callable[[str], bool] | None:

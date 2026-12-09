@@ -1,6 +1,7 @@
 """CellProfiler's per-object tables: their columns, what the links between them mean, and their roll-up into one row per root object.
 
 Every export carries the pipeline that wrote it (``Experiment.csv`` or ``Per_Experiment``), and the module that identified an object says what its link to the parent means.
+An export that holds CellProfiler's own relationship table (``Object relationships.csv`` or ``Per_RelationshipTypes``) names that module for each link it records.
 """
 
 from __future__ import annotations
@@ -39,8 +40,8 @@ def prefix_columns(frame: pd.DataFrame, obj: str) -> pd.DataFrame:
 
 
 #: What a link from a child table to a parent object means.
-#: ``compartment``: one child per parent, a region of the same cell (IdentifySecondaryObjects, IdentifyTertiaryObjects, ExpandOrShrinkObjects).
-#: ``subset``: the child is one of the parent's objects, kept by FilterObjects or MaskObjects.
+#: ``compartment``: one child per parent, a region of the same cell (IdentifySecondaryObjects, IdentifyTertiaryObjects, ExpandOrShrinkObjects, and the modules that dilate, erode, fill or shrink objects).
+#: ``subset``: the child is one of the parent's objects, kept by FilterObjects, MaskObjects, EditObjectsManually or ClassifyObjects.
 #: ``aggregate``: many children per parent, related by RelateObjects.
 #: ``carrier``: a copy of an object that holds only its link (ResizeObjects, RelateObjects' saved children, the measurement-free input of a filter).
 LINK_KINDS = ("compartment", "subset", "aggregate", "carrier")
@@ -54,6 +55,12 @@ _MODULES = {
         "compartment",
     ),
     "ExpandOrShrinkObjects": ("Name the output objects", ("Select the input objects",), "compartment"),
+    **dict.fromkeys(
+        ("DilateObjects", "ErodeObjects", "FillObjects", "ShrinkToObjectCenters"),
+        ("Name the output object", ("Select the input object",), "compartment"),
+    ),
+    "EditObjectsManually": ("Name the edited objects", ("Select the objects to be edited",), "subset"),
+    "ClassifyObjects": ("Name the output objects", ("Select the object name",), "subset"),
     "RelateObjects": ("Child objects", ("Parent objects",), "aggregate"),
     "FilterObjects": ("Name the output objects", ("Select the objects to filter",), "subset"),
     "MaskObjects": ("Name the masked objects", ("Select objects to be masked",), "subset"),
@@ -87,11 +94,15 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
         for key, value in pairs:
             settings.setdefault(key, value)
         module = header.group(1)
+        # ClassifyObjects makes objects only of the classes it is asked to save, one setting each.
+        if module == "ClassifyObjects" and settings.get("Save classes as new object sets?") != "Yes":
+            continue
         child_key, parent_keys, kind = _MODULES[module]
-        child = settings.get(child_key)
+        children = [value for key, value in pairs if key == child_key]
+        child = children[0] if children else None
         for parent in (settings.get(key) for key in parent_keys):
-            if child and parent and parent != "None":
-                links[(child, parent)] = kind
+            if parent and parent != "None":
+                links |= dict.fromkeys(((name, parent) for name in children if name), kind)
         if (
             module == "RelateObjects"
             and settings.get("Do you want to save the children with parents as a new object set?") == "Yes"
@@ -103,12 +114,32 @@ def pipeline_links(text: str) -> dict[tuple[str, str], str]:
             if primary and new and child:
                 links[(new, primary)] = "subset"
                 links[(child, new)] = "compartment"
-        # FilterObjects relabels each additional object with the objects it keeps.
+        # FilterObjects relabels each additional object with the objects it keeps, and can keep the others too.
         if module == "FilterObjects":
             for source, target in _relabels(pairs):
                 links[(target, source)] = "subset"
                 if child:
                     links[(target, child)] = "compartment"
+            removed, parent = settings.get("Name the objects removed by the filter"), settings.get(parent_keys[0])
+            if settings.get("Keep removed objects as a separate set?") == "Yes" and removed and parent:
+                links[(removed, parent)] = "subset"
+    return links
+
+
+def relationship_links(rows: Iterable[Sequence[Any]], pipeline: str | None) -> dict[tuple[str, str], str]:
+    """The ``(child, parent)`` links CellProfiler's relationship table records, and the kind of each, as :func:`pipeline_links` gives it.
+
+    Args:
+        rows: ``(module, relationship, first object, second object)``, the module by name, or by number as a database records it, which `pipeline` names.
+        pipeline: The pipeline text, if the export holds it.
+    """
+    names = {number: module for module, number, _ in _HEADER_RE.findall(pipeline or "")}
+    links: dict[tuple[str, str], str] = {}
+    for module, relationship, first, second in rows:
+        name = names.get(str(module), str(module))
+        # "Removed" relates the smaller objects IdentifyTertiaryObjects removed to the region it made of them.
+        if relationship in ("Parent", "Removed") and name in _MODULES and first != second:
+            links[(str(second), str(first))] = _MODULES[name][2]
     return links
 
 
@@ -122,7 +153,8 @@ def _relabels(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
 def relabelled(text: str) -> dict[str, str]:
     """The objects FilterObjects relabelled in a pipeline, each with the filtered objects it kept.
 
-    CellProfiler writes no ``Parent_`` column for a relabelled object, but its object k is the one around kept object k.
+    A relabelled object k is the one around kept object k, and it has no ``Parent_`` column of them.
+    CellProfiler 4.2.8 writes it no ``Parent_`` column at all when the module does not keep the removed objects, as an operator-precedence slip in ``FilterObjects.get_measurement_columns`` drops it; when it keeps them, the column names the object relabelled.
     """
     found: dict[str, str] = {}
     for block in _MODULE_RE.split(text):
@@ -152,6 +184,7 @@ def classify(
     counts: pd.DataFrame,
     relations: Mapping[str, Mapping[str, str]] | None,
     columns: Mapping[str, Sequence[str]] | None = None,
+    relationships: Iterable[Sequence[Any]] = (),
 ) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], str]]:
     """The kind of every ``Parent_`` link of every table, keyed by child and then by parent.
 
@@ -162,6 +195,7 @@ def classify(
         counts: The image table, whose ``Count_<Object>`` columns the classification without a pipeline compares.
         relations: Kinds given by the user, which override any other source.
         columns: Every column name of each table, when `tables` holds only some of them.
+        relationships: The rows of CellProfiler's relationship table, as :func:`relationship_links` reads them, which the pipeline only fills in.
 
     Returns:
         For each table, its parent objects and the kind of the link to each, ``"split"`` for a link SplitOrMergeObjects made; and the ``(child, parent)`` links neither the pipeline nor a name rule classifies, with the kind the tables suggest for each.
@@ -171,14 +205,14 @@ def classify(
     """
     check_relations(relations)
     names = columns or {name: list(frame.columns) for name, frame in tables.items()}
-    from_pipeline = pipeline_links(pipeline) if pipeline else {}
+    known = (pipeline_links(pipeline) if pipeline else {}) | relationship_links(relationships, pipeline)
     given = {(child, parent): kind for child, parents in (relations or {}).items() for parent, kind in parents.items()}
     links: dict[str, dict[str, str]] = {}
     unexplained: dict[tuple[str, str], str] = {}
     for child, frame in tables.items():
         links[child] = {}
         for parent in (column.removeprefix("Parent_") for column in frame.columns if column.startswith("Parent_")):
-            kind = given.get((child, parent)) or from_pipeline.get((child, parent))
+            kind = given.get((child, parent)) or known.get((child, parent))
             if kind is None:
                 kind = _by_name(child, parent, names, counts)
             if kind == "subset" and not measured.get(parent, True):
@@ -200,19 +234,6 @@ def _likely(child: str, parent: str, tables: Mapping[str, pd.DataFrame], measure
     frame = tables[child]
     linked = frame.loc[frame[f"Parent_{parent}"].fillna(0) > 0, ["ImageNumber", f"Parent_{parent}"]]
     return "aggregate" if linked.duplicated().any() else "compartment"
-
-
-def unexplained_message(unexplained: Mapping[tuple[str, str], str], pipeline: bool) -> str:
-    """What the links in `unexplained` lack, and the ``relations=`` that reads them as the tables suggest."""
-    names = ", ".join(f"{child} -> {parent}" for child, parent in sorted(unexplained))
-    suggested: dict[str, dict[str, str]] = {}
-    for (child, parent), kind in sorted(unexplained.items()):
-        suggested.setdefault(child, {})[parent] = kind
-    source = "the pipeline does not make them" if pipeline else "the export holds no pipeline"
-    return (
-        f"cannot tell what the link(s) {names} mean, as {source}; pass relations={suggested} if the pipeline made "
-        f"them so (the kinds are {', '.join(LINK_KINDS)})"
-    )
 
 
 def _by_name(child: str, parent: str, names: Mapping[str, Sequence[str]], counts: pd.DataFrame) -> str | None:
