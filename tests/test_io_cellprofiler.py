@@ -421,6 +421,8 @@ def test_an_export_of_image_metadata_only_reads_as_a_table_without_features(tmp_
     assert adata.n_vars == 0
     assert validate(adata).ok, validate(adata).errors
     assert "holds image metadata and no measurement" in caplog.text
+    mt.io.write(adata, tmp_path / "images.h5ad")
+    assert list(mt.io.read(tmp_path / "images.h5ad").obs_names) == list(adata.obs_names)
 
 
 def test_a_profile_of_locations_only_warns_and_names_the_per_object_reader(tmp_path, caplog):
@@ -717,6 +719,276 @@ def test_aggregated_areas_are_not_scored_as_cell_areas_and_names_keep_the_statis
     assert list(renamed.var_names) == ["Nucleoli_Count_count"]
 
 
+@pytest.fixture(scope="module")
+def periscope():
+    return mt.io.read_cellprofiler_csv(EXPORTS / "periscope_site21")
+
+
+def test_barcode_calls_roll_up_to_the_call_every_focus_agrees_on(periscope):
+    """A cell's barcode is the call all its foci carry; a majority vote called a cell whose foci disagree."""
+    foci = pd.read_csv(EXPORTS / "periscope_site21" / "Foci.csv")
+    linked = pd.read_csv(EXPORTS / "periscope_site21" / "BarcodeFoci.csv").merge(
+        foci, left_on="Parent_Foci", right_on="ObjectNumber", suffixes=("", "_focus")
+    )
+    linked = linked[linked["Parent_Cells"] > 0]
+    adata = mt.tl.aggregate_objects(periscope, root="Cells", func="count", score="Foci_Barcode_MatchedTo_Score")
+
+    obs = adata.obs.set_index("Metadata_ObjectNumber")
+    calls = linked.groupby("Parent_Cells")["Barcode_MatchedTo_GeneCode"]
+    expected = calls.agg(lambda values: values.iloc[0] if values.nunique() == 1 else None)
+    column = "Foci_Barcode_MatchedTo_GeneCode"
+    assert obs.loc[expected.index, f"{column}_call"].to_dict() == expected.to_dict()
+    assert expected.isna().any() and expected.notna().any()
+    assert obs[f"{column}_call_score"].dropna().between(0, 1).all()
+    assert obs["Foci_Barcode_MatchedTo_ID_call"].dropna().str.isdigit().all()
+    assert not [c for c in obs.columns if c.endswith(("_majority", "_fraction", "_n_distinct", "_tie"))]
+    assert not [name for name in adata.var_names if "_Barcode_" in name]
+
+
+def test_foci_that_disagree_give_no_call(periscope):
+    tables = dict(periscope)
+    foci = tables["Foci"].copy()
+    column = "Foci_Barcode_MatchedTo_GeneCode"
+    first = (foci.obs["Metadata_ObjectNumber"] == 1).to_numpy()
+    foci.obs[column] = foci.obs[column].astype(str).where(~first, "ZZZ")
+    tables["Foci"] = foci
+    obs = mt.tl.aggregate_objects(tables, root="Cells", func="count").obs.set_index("Metadata_ObjectNumber")
+    # Cell 3 now holds one focus each of ZZZ, MYO1F and ATP2A1, which a majority vote called ATP2A1.
+    assert pd.isna(obs.loc[3, f"{column}_call"])
+
+
+def test_a_cell_without_foci_has_no_call_and_round_trips(periscope, tmp_path):
+    adata = mt.tl.aggregate_objects(periscope, root="Cells", func="count", score="Foci_Barcode_MatchedTo_Score")
+    column = "Foci_Barcode_MatchedTo_Barcode"
+    mt.io.write(adata, tmp_path / "cells.h5ad")
+    obs = mt.io.read(tmp_path / "cells.h5ad").obs.set_index("Metadata_ObjectNumber")
+    assert pd.isna(obs.loc[1, f"{column}_call"])
+    assert np.isnan(obs.loc[1, f"{column}_call_score"])
+    assert obs[f"{column}_call_score"].dtype == "float64"
+
+
+def test_the_reader_passes_score_to_the_roll_up(periscope):
+    """The barcode score of the winning call could only be had by reading the tables and rolling them up by hand."""
+    score = "Foci_Barcode_MatchedTo_Score"
+    adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count", score=score)
+    expected = mt.tl.aggregate_objects(periscope, root="Cells", func="count", score=score)
+    column = "Foci_Barcode_MatchedTo_GeneCode_call_score"
+    np.testing.assert_array_equal(adata.obs[column].to_numpy(), expected.obs[column].to_numpy())
+    assert adata.uns["mantispy"]["params"]["read_cellprofiler"]["score"] == score
+    with pytest.raises(ValueError, match="pass func= as well"):
+        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", score=score)
+
+
+def test_a_score_that_is_no_childs_column_is_refused(periscope):
+    with pytest.raises(KeyError, match="'Barcode_MatchedTo_Score' is not a column"):
+        mt.tl.aggregate_objects(periscope, root="Cells", func="count", score="Barcode_MatchedTo_Score")
+
+
+# --- several exports -----------------------------------------------------------
+
+
+def _site(tmp_path, name, *, site, children=True, source="beginner"):
+    """A copy of an export as another site, optionally without nucleoli."""
+    directory = tmp_path / name
+    shutil.copytree(EXPORTS / source, directory)
+    path = directory / "MyExpt_Image.csv"
+    image = pd.read_csv(path)
+    if site is None:
+        image = image.drop(columns=["Metadata_Plate", "Metadata_Well", "Metadata_Site"])
+    else:
+        image["Metadata_Site"] = site
+    if not children:
+        image["Count_Nucleoli"] = 0
+    image.to_csv(path, index=False)
+    if not children:
+        for table in ("MyExpt_Nucleoli.csv", "MyExpt_NucleoliChildObjects.csv"):
+            pd.read_csv(directory / table).iloc[:0].to_csv(directory / table, index=False)
+    return directory
+
+
+def test_several_exports_stack_and_a_site_without_children_counts_zero(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2, children=False)]
+    adata = mt.io.read_cellprofiler(sites, func=("count", "mean"))
+    one = mt.io.read_cellprofiler(sites[0], func=("count", "mean"))
+
+    second = adata.obs_names.str.startswith("s2:")
+    assert second.sum() == one.n_obs == (~second).sum()
+    assert not adata.obs_names.has_duplicates
+    assert (adata[second, "Nucleoli_count"].X == 0).all()
+    assert np.isnan(adata[second, "Nucleoli_AreaShape_Area_mean"].X).all()
+    np.testing.assert_array_equal(adata[~second].X, one[:, adata.var_names].X)
+    assert not [name for name in adata.var_names if "_Mean_Nucleoli_" in name]
+    assert len(adata.uns["mantispy"]["image_table"]) == 2 * len(one.uns["mantispy"]["image_table"])
+    assert validate(adata).ok, validate(adata).errors
+
+
+@pytest.mark.parametrize("truncated", [False, True], ids=["no file", "header only"])
+def test_a_site_whose_counted_children_have_no_table_is_missing_not_zero(tmp_path, caplog, truncated):
+    """The image table counts nucleoli the export does not hold, so 0 nucleoli would be made up."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    for table in ("MyExpt_Nucleoli.csv", "MyExpt_NucleoliChildObjects.csv"):
+        if truncated:
+            pd.read_csv(sites[1] / table).iloc[:0].to_csv(sites[1] / table, index=False)
+        else:
+            (sites[1] / table).unlink()
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        adata = mt.io.read_cellprofiler(sites, func=("count", "mean"))
+
+    second = adata.obs_names.str.startswith("s2:")
+    assert np.isnan(adata[second, "Nucleoli_count"].X).all()
+    assert not np.isnan(adata[~second, "Nucleoli_count"].X).any()
+    assert sum("Nucleoli" in r.getMessage() and "['s2']" in r.getMessage() for r in caplog.records) == 1
+    with pytest.raises(ValueError, match=r"Nucleoli.*\['s2'\]"):
+        mt.io.read_cellprofiler(sites, func=("count", "mean"), strict=True)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["eager", "out"])
+def test_barcode_calls_of_a_site_without_its_foci_table_are_missing(tmp_path, stream):
+    """The number of distinct barcodes is an integer, so it cannot hold NaN and was filled with 0."""
+    sites = []
+    for site in (21, 22):
+        sites.append(tmp_path / f"s{site}")
+        shutil.copytree(EXPORTS / "periscope_site21", sites[-1])
+        image = pd.read_csv(sites[-1] / "Image.csv").assign(Metadata_Site=site)
+        image.to_csv(sites[-1] / "Image.csv", index=False)
+    (sites[1] / "Foci.csv").unlink()
+    out = {"out": tmp_path / "cells.h5ad"} if stream else {}
+    adata = mt.io.read_cellprofiler(sites, func="count", **out)
+
+    column = "Foci_Barcode_MatchedTo_Barcode_call"
+    second = adata.obs_names.str.startswith("s22:")
+    assert adata.obs.loc[second, column].isna().all()
+    assert adata.obs.loc[~second, column].notna().any()
+    X = np.asarray(adata[:, "Foci_count"].X.compute() if stream else adata[:, "Foci_count"].X).ravel()
+    assert np.isnan(X[second]).all() and not np.isnan(X[~second]).any()
+
+
+def test_several_exports_warn_once_for_the_read_and_name_the_possible_roots(tmp_path, caplog):
+    """PERISCOPE reads 86 sites at once; each logged its own lines about the foci it left out."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.io.read_cellprofiler(sites)
+    assert [record.getMessage() for record in caplog.records] == [
+        "left out ['Nucleoli'], of which one Cells can have several; pass func= (for example "
+        "func=('count', 'mean')) to roll them into it"
+    ]
+    with pytest.raises(ValueError, match=r"no 'Nope' table in any of the 2 exports; pass root= one of \['Cells'"):
+        mt.io.read_cellprofiler(sites, root="Nope")
+
+
+def test_a_list_of_image_only_exports_read_with_root_raises():
+    assert mt.io.read_cellprofiler([EXPORTS / "qc"]).n_obs == 3
+    with pytest.raises(
+        ValueError, match="no 'Cells' table in any of the 1 exports, of which 1 hold image measurements"
+    ):
+        mt.io.read_cellprofiler([EXPORTS / "qc"], root="Cells")
+
+
+def test_several_exports_stream_through_a_file_and_read_back_lazily(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2, children=False)]
+    eager = mt.io.read_cellprofiler(sites, func=("count", "mean"))
+    lazy = mt.io.read_cellprofiler(sites, func=("count", "mean"), out=tmp_path / "cells.h5ad")
+
+    assert type(lazy.X).__module__.startswith("dask")
+    assert list(lazy.var_names) == list(eager.var_names)
+    assert list(lazy.obs_names) == list(eager.obs_names)
+    np.testing.assert_array_equal(np.asarray(lazy.X.compute()), eager.X)
+    pd.testing.assert_frame_equal(lazy.uns["mantispy"]["image_table"], eager.uns["mantispy"]["image_table"])
+    assert list(lazy.uns["mantispy"]["params"]["read_cellprofiler"]["path"]) == [str(site) for site in sites]
+    assert not [path.name for path in tmp_path.iterdir() if path.name.startswith(".cells.h5ad")]
+
+
+def test_streaming_needs_dask(tmp_path, monkeypatch):
+    import importlib.util
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "dask" else find_spec(name))
+    with pytest.raises(ImportError, match=r"mantispy\[lazy\]"):
+        mt.io.read_cellprofiler([EXPORTS / "beginner"], out=tmp_path / "cells.h5ad")
+
+
+def test_an_image_only_export_adds_images_and_a_non_export_is_named(tmp_path):
+    other = tmp_path / "heatmap"
+    other.mkdir()
+    (other / "heatmap.png").write_bytes(b"")
+    sites = [_site(tmp_path, "s1", site=1), EXPORTS / "qc", other]
+    with pytest.raises(FileNotFoundError, match=r"1 of 3 paths are not CellProfiler exports: \[.*heatmap'\]"):
+        mt.io.read_cellprofiler(sites)
+    adata = mt.io.read_cellprofiler(sites, skip_non_exports=True)
+    assert adata.n_obs == mt.io.read_cellprofiler(sites[0]).n_obs
+    images = adata.uns["mantispy"]["image_table"]
+    assert len(images) == len(mt.io.read_cellprofiler(EXPORTS / "qc").obs) + 2
+    assert validate(adata).ok, validate(adata).errors
+
+
+def test_exports_without_site_metadata_get_the_directory_in_the_image_id(tmp_path):
+    sites = [_site(tmp_path, "run1", site=None), _site(tmp_path, "run2", site=None)]
+    adata = mt.io.read_cellprofiler(sites)
+    assert {image_id.split("|")[0] for image_id in adata.obs["Metadata_ImageID"]} == {"run1", "run2"}
+    assert validate(adata).ok, validate(adata).errors
+
+
+def test_two_exports_of_the_same_image_are_refused(tmp_path):
+    sites = [_site(tmp_path, "a", site=1), _site(tmp_path, "b", site=1)]
+    with pytest.raises(ValueError, match="both hold the image"):
+        mt.io.read_cellprofiler(sites)
+
+
+def test_several_image_only_exports_stream_into_one_table(tmp_path):
+    sites = [_site(tmp_path, "q1", site=1, source="qc"), _site(tmp_path, "q2", site=2, source="qc")]
+    adata = mt.io.read_cellprofiler(sites, out=tmp_path / "images.h5ad")
+    assert (
+        adata.n_obs == len(adata.uns["mantispy"]["image_table"]) == 2 * len(pd.read_csv(sites[0] / "MyExpt_Image.csv"))
+    )
+    assert adata.uns["mantispy"]["resolution"] == "aggregate"
+
+
+# --- leaving out channels -----------------------------------------------------
+
+SEQUENCING = ["Cycle*", "Barcodes_*", "Masked*", "CellOutlineImage"]
+
+
+def test_excluded_channels_leave_x_with_every_pair_they_are_in():
+    everything = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count")
+    adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func="count", exclude_channels=SEQUENCING)
+
+    assert "Cells_Correlation_K_Cycle01_DAPI_ConA" in everything.var_names
+    assert "Cells_Correlation_K_Cycle01_DAPI_ConA" not in adata.var_names
+    left = {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    assert "ConA" in left and not [
+        name for name in left if name.startswith(("Cycle", "Barcodes_", "Masked", "CellOut"))
+    ]
+    np.testing.assert_array_equal(adata.X, everything[:, adata.var_names].X)
+    pd.testing.assert_frame_equal(adata.obs, everything.obs)
+
+
+def test_a_child_whose_every_feature_is_excluded_keeps_its_count():
+    """Every feature of BarcodeFoci is measured in a sequencing image, and a table without features reads as a link carrier."""
+    adata = mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func=("count", "mean"), exclude_channels=SEQUENCING)
+    assert "BarcodeFoci_count" in adata.var_names
+    assert not [name for name in adata.var_names if name.startswith("BarcodeFoci_Intensity_")]
+
+
+def test_an_excluded_channel_no_feature_has_is_refused():
+    with pytest.raises(ValueError, match=r"\['Cylce\*'\]"):
+        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", exclude_channels=["ConA", "Cylce*"])
+
+
+def test_an_excluded_channel_needs_a_feature_in_one_export_only(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    path = sites[1] / "MyExpt_Cells.csv"
+    cells = pd.read_csv(path)
+    channel = mt.io.read_cellprofiler(sites[0]).var["channel"].dropna().iloc[0].split("|")[0]
+    for table in sites[1].glob("MyExpt_*.csv"):
+        frame = pd.read_csv(table)
+        frame[[c for c in frame.columns if f"_{channel}" not in c]].to_csv(table, index=False)
+    assert len(pd.read_csv(path).columns) < len(cells.columns)
+    adata = mt.io.read_cellprofiler(sites, exclude_channels=[channel])
+    assert channel not in {name for value in adata.var["channel"].dropna() for name in value.split("|")}
+    with pytest.raises(ValueError, match="Nope"):
+        mt.io.read_cellprofiler(sites, exclude_channels=["Nope"])
+
+
 def test_cellprofilers_own_means_are_left_out_only_where_mean_replaces_them():
     """func='count' or 'median' dropped Nuclei_Mean_Nucleoli_* and put nothing in their place."""
 
@@ -824,3 +1096,86 @@ def test_an_export_that_found_no_object_keeps_its_images(tmp_path, source):
     assert len(tables["Image"].uns["mantispy"]["image_table"]) == len(
         pd.read_csv(EXPORTS / "beginner" / "MyExpt_Image.csv")
     )
+
+
+def _periscope_site(tmp_path, site, *, empty=()):
+    """A copy of the PERISCOPE site as `site`, with the tables of `empty` cut to their header and counted 0."""
+    directory = tmp_path / f"s{site}"
+    shutil.copytree(EXPORTS / "periscope_site21", directory)
+    image = pd.read_csv(directory / "Image.csv").assign(Metadata_Site=site)
+    image.assign(**{f"Count_{name}": 0 for name in empty}).to_csv(directory / "Image.csv", index=False)
+    for name in empty:
+        pd.read_csv(directory / f"{name}.csv").iloc[:0].to_csv(directory / f"{name}.csv", index=False)
+    return directory
+
+
+def test_a_site_that_found_no_object_adds_its_images(tmp_path):
+    """Every pooled screen has such a site, and a list holding one stopped with a bare StopIteration."""
+    objects = ["Cells", "Cytoplasm", "Nuclei", "Foci", "Foci_PreMask", "BarcodeFoci", "Foci_NonCellEdge"]
+    objects += ["RelateObjects", "Resize_Foci", "ResizeCells", "ResizeNuclei", "ResizeConfluent", "ConfluentRegions"]
+    sites = [_periscope_site(tmp_path, 21), _periscope_site(tmp_path, 22, empty=objects)]
+    adata = mt.io.read_cellprofiler(sites, func="mean")
+    assert adata.n_obs == mt.io.read_cellprofiler(sites[0]).n_obs
+    assert set(adata.uns["mantispy"]["image_table"]["Metadata_Site"]) == {21, 22}
+
+
+def test_a_score_needs_its_column_in_one_export_only(tmp_path):
+    """A site whose foci tables are empty has no score column, which stopped the whole read."""
+    foci = ["Foci", "Foci_PreMask", "BarcodeFoci", "Foci_NonCellEdge", "RelateObjects", "Resize_Foci"]
+    sites = [_periscope_site(tmp_path, 21), _periscope_site(tmp_path, 22, empty=foci)]
+    score = "Foci_Barcode_MatchedTo_Score"
+    adata = mt.io.read_cellprofiler(sites, func="count", score=score)
+    column = adata.obs["Foci_Barcode_MatchedTo_GeneCode_call_score"]
+    second = adata.obs_names.str.startswith("s22:")
+    assert column[second].isna().all() and column[~second].notna().any()
+    assert (adata[second, "Foci_count"].X == 0).all()
+    with pytest.raises(KeyError, match="in any export"):
+        mt.io.read_cellprofiler(sites, func="count", score="Nope")
+
+
+def test_metadata_one_export_lacks_is_missing_there_not_made_up(tmp_path):
+    """Metadata_Site of an export without it read 0, and a control flag it lacked read True."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    path = sites[0] / "MyExpt_Image.csv"
+    pd.read_csv(path).assign(Metadata_IsControl=False).to_csv(path, index=False)
+    path = sites[1] / "MyExpt_Image.csv"
+    pd.read_csv(path).drop(columns="Metadata_Site").to_csv(path, index=False)
+    obs = mt.io.read_cellprofiler(sites).obs
+    second = obs.index.str.startswith("s2:")
+    assert obs.loc[second, "Metadata_Site"].isna().all()
+    assert (obs.loc[~second, "Metadata_Site"] == 1).all()
+    assert obs.loc[second, "Metadata_IsControl"].isna().all()
+    assert not obs.loc[~second, "Metadata_IsControl"].any()
+
+
+def test_cellprofilers_own_means_stay_in_a_list_read_without_mean(tmp_path):
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2, children=False)]
+    adata = mt.io.read_cellprofiler(sites, func="count")
+    assert [name for name in adata.var_names if name.startswith("Nuclei_Mean_Nucleoli_")]
+
+
+def test_a_list_read_refuses_what_it_cannot_read_before_reading(tmp_path, caplog):
+    """A bad out= suffix failed after every export was read, a repeated path was read once, and a wrong root reported a channel."""
+    sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
+    with pytest.raises(ValueError, match=r"\.h5ad or \.zarr"):
+        mt.io.read_cellprofiler(sites, out=tmp_path / "cells.h5")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["s1", "s2"]
+    with pytest.raises(ValueError, match="more than once"):
+        mt.io.read_cellprofiler([*sites, sites[0]])
+    with pytest.raises(ValueError, match="no 'Spots' table"):
+        mt.io.read_cellprofiler(sites, root="Spots", exclude_channels="OrigDNA")
+    with pytest.raises(ValueError, match="relative to the export"):
+        mt.io.read_cellprofiler(sites, files={"Nucleoli": sites[0] / "MyExpt_Nucleoli.csv"})
+    platemap = pd.DataFrame({"Metadata_Well": ["Z99"], "Metadata_Perturbation": ["x"]})
+    with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
+        mt.io.read_cellprofiler(sites, platemap=platemap)
+    assert caplog.text.count("have no row in the platemap") == 1
+
+
+def test_exports_of_the_same_name_and_a_stray_database_are_told_apart(tmp_path):
+    """Two directories both named analysis shared their observation names; a Thumbs.db made a directory a database."""
+    sites = [_site(tmp_path / plate, "analysis", site=site) for plate, site in (("p1", 1), ("p2", 2))]
+    (tmp_path / "thumbs").mkdir()
+    (tmp_path / "thumbs" / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0")
+    adata = mt.io.read_cellprofiler([*sites, tmp_path / "thumbs"], skip_non_exports=True)
+    assert {name.split(":")[0] for name in adata.obs_names} == {"p1/analysis", "p2/analysis"}

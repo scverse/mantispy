@@ -10,6 +10,7 @@ import os
 import shutil
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -335,8 +336,46 @@ def _ancestor_name(path: Path, depth: int) -> str:
     return base.name if depth == 1 else base.parents[depth - 2].name
 
 
-def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd.DataFrame:
-    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one."""
+@dataclass
+class Unmatched:
+    """The rows a platemap does not name, gathered over the joins of a read and logged once."""
+
+    rows: int = 0
+    total: int = 0
+    #: The keys of ``obs`` that no platemap row names.
+    missing: set[str] = field(default_factory=set)
+    #: The keys of ``obs``, and of the platemap.
+    seen: set[str] = field(default_factory=set)
+    offered: set[str] = field(default_factory=set)
+    on: list[str] = field(default_factory=list)
+
+    def log(self) -> None:
+        """Warn about the rows without a platemap row, with a few keys from each side that did not match."""
+        if self.rows:
+            get_logger().warning(
+                "%d of %d rows have no row in the platemap %s, so they lack its columns; unmatched in obs: %s, "
+                "in the platemap: %s",
+                self.rows,
+                self.total,
+                self.on,
+                sorted(self.missing)[:5],
+                sorted(self.offered - self.seen)[:5],
+            )
+
+
+def _keys(frame: pd.DataFrame, on: list[str]) -> set[str]:
+    """The distinct values of the `on` columns of `frame`, joined with ``:``."""
+    unique = frame[on].drop_duplicates()
+    return set(unique.agg(":".join, axis=1)) if len(unique) else set()
+
+
+def _join_platemap(
+    obs: pd.DataFrame, platemap: str | Path | pd.DataFrame, unmatched: Unmatched | None = None
+) -> pd.DataFrame:
+    """Left-join a platemap onto ``obs`` by well, and by plate when both carry one.
+
+    The rows it does not name are logged, or added to `unmatched` for a caller that logs them once.
+    """
     frame = platemap.copy() if isinstance(platemap, pd.DataFrame) else _read_frame(Path(platemap))
     if "Metadata_Well" not in frame:
         raise ValueError("platemap must contain a 'Metadata_Well' column")
@@ -359,25 +398,31 @@ def _join_platemap(obs: pd.DataFrame, platemap: str | Path | pd.DataFrame) -> pd
             f"such as {duplicated.head(3).to_dict('records')}, which would multiply the rows of those "
             "wells. De-duplicate the platemap first."
         ) from error
-    unmatched = int((joined.pop("_platemap_match") == "left_only").sum())
-    if unmatched:
-        get_logger().warning(
-            "%d of %d rows have no row in the platemap %s, so they lack its columns",
-            unmatched,
-            len(joined),
-            on,
-        )
+    missed = (joined.pop("_platemap_match") == "left_only").to_numpy()
+    report = Unmatched() if unmatched is None else unmatched
+    report.rows += int(missed.sum())
+    report.total += len(joined)
+    report.missing |= _keys(left.loc[missed], on)
+    report.seen |= _keys(left, on)
+    report.offered |= _keys(frame, on)
+    report.on = on
+    if unmatched is None:
+        report.log()
     joined.index = obs.index
     return categorize_metadata(joined)
 
 
 def _index(
-    adata: ad.AnnData, *, platemap: str | Path | pd.DataFrame | None, index_columns: Sequence[str] | None
+    adata: ad.AnnData,
+    *,
+    platemap: str | Path | pd.DataFrame | None,
+    index_columns: Sequence[str] | None,
+    unmatched: Unmatched | None = None,
 ) -> ad.AnnData:
-    """`adata` with `platemap` joined onto ``obs`` and ``obs`` indexed by `index_columns`."""
+    """`adata` with `platemap` joined onto ``obs``, as :func:`_join_platemap` joins it, and ``obs`` indexed by `index_columns`."""
     obs = as_frame(adata.obs)
     if platemap is not None:
-        obs = _join_platemap(obs, platemap)
+        obs = _join_platemap(obs, platemap, unmatched)
     if index_columns:
         if missing := [column for column in index_columns if column not in obs.columns]:
             raise KeyError(f"index columns not in metadata: {missing}")

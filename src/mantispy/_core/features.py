@@ -85,6 +85,9 @@ NON_FEATURE_GROUPS = frozenset(
     }
 )
 
+#: Feature groups that identify an object rather than measure it, kept in ``obs`` of its table even where numeric.
+IDENTITY_GROUPS = ("Barcode",)
+
 CHANNEL_BEARING_GROUPS = frozenset(
     {
         "Intensity",

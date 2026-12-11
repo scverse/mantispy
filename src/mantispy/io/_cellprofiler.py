@@ -11,6 +11,7 @@ import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from anndata import AnnData
 
 from mantispy._core._objects import (
     KEYS,
+    ChannelFilter,
     Omissions,
     carriers,
     classify,
@@ -28,14 +30,14 @@ from mantispy._core._objects import (
     statistics,
     unexplained_message,
 )
-from mantispy._core.features import CHANNEL_BEARING_GROUPS, parse_feature_names
+from mantispy._core.features import CHANNEL_BEARING_GROUPS, IDENTITY_GROUPS, parse_feature_names
 from mantispy._core.frames import as_frame
 from mantispy._core.logging import get_logger
 from mantispy._core.plate import normalize_wells
 from mantispy._core.provenance import record_params
 from mantispy._core.schema import make_image_id
 from mantispy.io._cp_export import SQLITE_SUFFIXES, RawExport, export_prefix, extract_csv, extract_sqlite
-from mantispy.io._profiles import _index, from_dataframe
+from mantispy.io._profiles import Unmatched, _index, from_dataframe
 
 #: The columns that say where each image was loaded from; they belong to the image table, not to the objects.
 FILE_PREFIXES = ("FileName_", "PathName_", "URL_")
@@ -110,6 +112,14 @@ def _image_metadata(image: pd.DataFrame) -> pd.DataFrame:
     }
     renames |= {c: c for c in image.columns if c.startswith("Metadata_") and not _is_file_column(c)}
     return image[["ImageNumber", *renames]].rename(columns=renames)
+
+
+def _image_ids(metadata: pd.DataFrame, run: str | None) -> np.ndarray:
+    """``Metadata_ImageID`` of each image, with `run` in it when no plate, well or site tells the runs of several exports apart."""
+    ids = make_image_id(metadata.rename(columns={"ImageNumber": "Metadata_ImageNumber"}))
+    if run is not None and not any(column in metadata for column in _IDENTITY):
+        ids = np.array([f"{run}|{image_id}" for image_id in ids], dtype=object)
+    return ids
 
 
 #: Image columns that record how CellProfiler ran rather than what it measured, and which a spreadsheet export writes and a database export does not, or the other way round.
@@ -201,7 +211,7 @@ def _table(
     frame = pd.concat([frame, pd.DataFrame(added, index=frame.index)], axis=1)
     frame = frame.rename(columns={key: f"Metadata_{key}" for key in KEYS})
     numeric = frame.select_dtypes("number").columns
-    identity = [c for c in numeric if c.startswith(f"{obj}_Barcode_")]
+    identity = [c for c in numeric if c.startswith(tuple(f"{obj}_{group}_" for group in IDENTITY_GROUPS))]
     # A table of locations only, as an imported mask gives, keeps them in obs and has no feature.
     kept = identity if measured else [c for c in numeric if not c.startswith("Metadata_")]
     return from_dataframe(
@@ -235,6 +245,7 @@ def _finish(
     sentinels: float | Collection[float] | None = None,
     root: str | None = None,
     omissions: Omissions | None = None,
+    run: str | None = None,
 ) -> dict[str, AnnData]:
     """Turn the tables of an export into one stamped AnnData per object.
 
@@ -298,7 +309,7 @@ def _finish(
     hidden = set(carriers(links, measured))
 
     metadata = _image_metadata(image)
-    ids = make_image_id(metadata.rename(columns={"ImageNumber": "Metadata_ImageNumber"}))
+    ids = _image_ids(metadata, run)
     image_table = _image_table(image, metadata, ids)
     by_number = pd.Series(ids, index=metadata["ImageNumber"].to_numpy())
     result = {}
@@ -471,21 +482,30 @@ def _read_tables(
     channels: Sequence[str] | None = None,
     sentinels: float | Collection[float] | None = None,
     root: str | None = None,
+    omissions: Omissions | None = None,
+    run: str | None = None,
 ) -> dict[str, AnnData]:
     _check_path(path)
     if files and kind != "csv":
         raise ValueError(f"files= names the tables of a spreadsheet export, and {path} is an SQLite database")
     raw = extract_csv(path, files) if kind == "csv" else extract_sqlite(_database(path))
     if not any(len(frame) for frame in raw.objects.values()):
-        return {"Image": _image_only(raw, channels, sentinels)}
-    return _finish(raw, relations=relations, channels=channels, sentinels=sentinels, root=root)
+        return {"Image": _image_only(raw, channels, sentinels, run)}
+    return _finish(
+        raw, relations=relations, channels=channels, sentinels=sentinels, root=root, omissions=omissions, run=run
+    )
 
 
-def _image_only(raw: RawExport, channels: Sequence[str] | None, sentinels: float | Collection[float] | None) -> AnnData:
+def _image_only(
+    raw: RawExport,
+    channels: Sequence[str] | None,
+    sentinels: float | Collection[float] | None,
+    run: str | None = None,
+) -> AnnData:
     """An export of image measurements only, as one row per image stamped as ``tl.aggregate(by="Metadata_ImageID")`` stamps it."""
     image, _ = _prepare_image(raw)
     metadata = _image_metadata(image)
-    ids = make_image_id(metadata.rename(columns={"ImageNumber": "Metadata_ImageNumber"}))
+    ids = _image_ids(metadata, run)
     dropped = [
         c
         for c in image.columns
@@ -513,7 +533,7 @@ def _image_only(raw: RawExport, channels: Sequence[str] | None, sentinels: float
     return adata
 
 
-def _warn_featureless(root: str | None, kind: str) -> None:
+def _warn_featureless(root: str | None, kind: str | None) -> None:
     """Warn that a profile holds no feature, and say where the objects are."""
     if root is None:
         get_logger().warning("the export holds image metadata and no measurement; the metadata is in obs")
@@ -522,24 +542,50 @@ def _warn_featureless(root: str | None, kind: str) -> None:
             "the %s profile holds no feature, as no object joined to it was measured; "
             "mt.io.read_cellprofiler_%s returns every object with its locations in obs",
             root,
-            kind,
+            kind or "csv (or _sqlite)",
         )
 
 
+def _profile(
+    tables: dict[str, AnnData],
+    *,
+    root: str,
+    func: Sequence[str] | None,
+    strict: bool,
+    platemap: str | Path | pd.DataFrame | None,
+    index_columns: Sequence[str] | None,
+    score: str | None = None,
+    omissions: Omissions | None = None,
+    exclude: ChannelFilter | None = None,
+    unmatched: Unmatched | None = None,
+) -> AnnData:
+    """One export's tables as one profile: the image-only table without bookkeeping, or every root with its objects joined and rolled up."""
+    if list(tables) == ["Image"]:
+        adata = tables["Image"] if exclude is None else exclude.apply(tables["Image"])
+        adata.obs = profile_obs(as_frame(adata.obs))
+    else:
+        adata = combine(tables, root, func=func, strict=strict, omissions=omissions, score=score, exclude=exclude)
+    return _index(adata, platemap=platemap, index_columns=index_columns, unmatched=unmatched)
+
+
 def read_cellprofiler(
-    path: str | Path,
+    path: str | Path | Sequence[str | Path],
     *,
     root: str | None = None,
     func: str | Sequence[str] | None = None,
     platemap: str | Path | pd.DataFrame | None = None,
     index_columns: Sequence[str] | None = None,
     channels: Sequence[str] | None = None,
+    exclude_channels: str | Sequence[str] = (),
     sentinels: float | Collection[float] | None = None,
     relations: Mapping[str, Mapping[str, str]] | None = None,
     files: Mapping[str, str | Path] | None = None,
     strict: bool = False,
+    score: str | None = None,
+    skip_non_exports: bool = False,
+    out: str | Path | None = None,
 ) -> AnnData:
-    """Read a CellProfiler export into one profile, one row per `root` object.
+    """Read a CellProfiler export, or several, into one profile, one row per `root` object.
 
     `path` is a directory an ``ExportToSpreadsheet`` run wrote or an SQLite database an ``ExportToDatabase`` run wrote; :func:`read_cellprofiler_csv` and :func:`read_cellprofiler_sqlite` describe how each is read.
     The compartments of `root` (the objects one to one with it, such as the cytoplasm and nucleus of a cell) and its ancestors are joined onto it.
@@ -548,65 +594,105 @@ def read_cellprofiler(
     So is an object with a link nothing explains, unless it is `root`, whose own links must be explained.
     A profile without a feature, as an export of locations or of image metadata only gives, is returned with a warning.
 
+    Several exports, such as the one directory per site a pooled screen writes, are read one at a time and stacked.
+    Each gives the same columns: a column one export lacks, such as the roll-up of an object it found none of, is a count of 0 there and missing otherwise.
+    The count is missing too, with one warning or, with `strict`, an error, when the image table does not count 0 of them, as a table that was not exported leaves it.
+    An export of image measurements only adds its images to the image table and no row.
+    Without plate, well or site metadata the directory name enters ``Metadata_ImageID``, so the images of different runs never share one; two exports holding the same image raise.
+
     Args:
-        path: The export directory or database.
+        path: The export directory or database, or a list of them.
         root: The object one row of the profile is, ``"Cells"`` when left out.
             Left out, an export of image measurements only gives one row per image.
         func: The statistics to roll the objects a root has several of into it with, from ``"count"``, ``"mean"``, ``"median"`` and ``"std"``.
         platemap: A table, or a path to one, with a ``Metadata_Well`` column and optionally ``Metadata_Plate``, left-joined onto ``obs``.
         index_columns: ``obs`` columns joined with ``:`` into the observation index.
-            Without them the index is the row number.
+            Without them the index is the row number, after the directory name and ``:`` when `path` is a list.
         channels: Channel vocabulary passed to the feature-name parser.
             Read from the image table's ``FileName_`` columns and the intensity features when omitted.
+        exclude_channels: Channels whose features are left out before any roll-up, by name or case-sensitive glob over the whole name, for example ``["Cycle*", "Barcodes_*", "Masked*", "CellOutlineImage", "WellEdgeDistance"]`` for the sequencing and helper images of PERISCOPE.
+            A feature of two channels is left out when either matches; a feature without a channel in ``var`` stays, such as a count, a shape, or a measurement of an image the parser does not know as a channel.
         sentinels: Values in the feature matrix that stand for missing, replaced with NaN before any statistic is taken.
         relations: What a link means, by child and then by parent, as for :func:`read_cellprofiler_csv`.
         files: Object tables under custom file names, by object name, for a spreadsheet export.
         strict: Raise when a compartment row has no root or a root has no compartment, instead of warning with the count.
             A compartment row without a root is otherwise left out, and a root without a compartment gets NaN for its features.
+        score: With `func`, a numeric ``obs`` column of a child, such as ``"Foci_Barcode_MatchedTo_Score"``, averaged over the children that made the unanimous call, as :func:`~mantispy.tl.aggregate_objects` does.
+        skip_non_exports: Skip the paths of a list that are not CellProfiler exports, with one log line naming them, instead of raising.
+        out: An ``.h5ad`` or ``.zarr`` path to write the profile to, one export at a time, for a screen that does not fit in memory.
+            The profile is then read back from it lazily, as :func:`~mantispy.io.read` with ``lazy=True`` reads it.
+            Needs dask, from ``mantispy[lazy]``.
 
     Returns:
         An object-resolution :class:`~anndata.AnnData` with `root`'s centroid as ``Metadata_Center_X``/``Metadata_Center_Y``, the number of each joined object as ``Metadata_<Object>ObjectNumber``, the image table under ``uns["mantispy"]["image_table"]`` and this call's parameters.
         CellProfiler's other columns that are no measurement, such as locations, child counts and parent links, stay in the per-object tables.
 
     Raises:
-        FileNotFoundError: `path` is not a CellProfiler export.
+        FileNotFoundError: `path` is not a CellProfiler export, or a path of a list is not one and `skip_non_exports` is not set.
         NotImplementedError: `path` is an ExportToSpatialData store or a Cell Painting Gallery plate, which :func:`~mantispy.io.read_cellprofiler_spatialdata` and :func:`~mantispy.io.read_cellprofiler_gallery` read.
-        ValueError: There is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, or `func` names an unknown statistic.
+        ImportError: `out` is given and dask is not installed.
+        ValueError: There is no table for `root`, a link of `root` cannot be classified, a compartment is not one to one with `root`, `strict` is set and an object has no partner, `func` names an unknown statistic, a pattern of `exclude_channels` matches no channel, or two exports hold the same image.
 
     Examples:
         >>> import mantispy as mt
         >>> cells = mt.io.read_cellprofiler("analysis/", platemap="platemap.csv")  # doctest: +SKIP
         >>> cells = mt.io.read_cellprofiler("analysis/", func=("count", "mean"))  # doctest: +SKIP
+        >>> sites = sorted(Path("analysis").glob("CP257A-Well1-*"))  # doctest: +SKIP
+        >>> cells = mt.io.read_cellprofiler(
+        ...     sites, func=("count", "mean"), skip_non_exports=True, out="well1.h5ad"
+        ... )  # doctest: +SKIP
     """
-    path = Path(path)
+    from mantispy.io._cp_directories import read_directories
+
     stats = statistics(func) if func is not None else None
-    kind = _kind(path)
+    if score is not None and stats is None:
+        raise ValueError("score= summarises the children rolled up with func=; pass func= as well")
+    exclude = ChannelFilter(exclude_channels)
     name = root or "Cells"
-    tables = _read_tables(
-        path, kind, files=files, relations=relations, channels=channels, sentinels=sentinels, root=name
+    params = {
+        "root": name,
+        "func": stats,
+        "channels": channels,
+        "strict": strict,
+        "score": score,
+        "exclude_channels": exclude.patterns,
+    }
+    read: dict[str, Any] = {"files": files, "relations": relations, "channels": channels, "sentinels": sentinels}
+    profile: dict[str, Any] = {
+        "root": name,
+        "func": stats,
+        "strict": strict,
+        "score": score,
+        "exclude": exclude,
+        "platemap": platemap,
+        "index_columns": index_columns,
+    }
+    if isinstance(path, str | Path) and out is None:
+        path = Path(path)
+        kind = _kind(path)
+        tables = _read_tables(path, kind, root=name, **read)
+        image_only = list(tables) == ["Image"]
+        if image_only and root is not None:
+            raise ValueError(
+                f"there is no {root!r} table: {path} holds image measurements only; leave root= out to read one row "
+                "per image"
+            )
+        adata = _profile(tables, **profile)
+        exclude.check()
+        if not adata.n_vars:
+            _warn_featureless(None if image_only else name, kind)
+        record_params(adata, "read_cellprofiler", {"path": str(path), **params, "root": None if image_only else name})
+        return adata
+    paths = [Path(path)] if isinstance(path, str | Path) else [Path(p) for p in path]
+    adata = read_directories(
+        paths,
+        read=read,
+        profile=profile,
+        params=params,
+        skip_non_exports=skip_non_exports,
+        out=out,
+        images_only=root is None,
     )
-    image_only = list(tables) == ["Image"]
-    if image_only and root is not None:
-        raise ValueError(
-            f"there is no {root!r} table: {path} holds image measurements only; leave root= out to read one row per image"
-        )
-    if image_only:
-        adata = tables["Image"]
-        adata.obs = profile_obs(as_frame(adata.obs))
-    else:
-        adata = combine(tables, name, func=stats, strict=strict)
     if not adata.n_vars:
-        _warn_featureless(None if image_only else name, kind)
-    adata = _index(adata, platemap=platemap, index_columns=index_columns)
-    record_params(
-        adata,
-        "read_cellprofiler",
-        {
-            "path": str(path),
-            "root": None if image_only else name,
-            "func": stats,
-            "channels": channels,
-            "strict": strict,
-        },
-    )
+        _warn_featureless(name if adata.uns["mantispy"]["resolution"] == "object" else None, None)
     return adata

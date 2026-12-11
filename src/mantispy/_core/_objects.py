@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from typing import Any
 
 import anndata as ad
@@ -17,7 +18,7 @@ from anndata import AnnData
 
 from mantispy._core._numba import MEAN, MEDIAN, STD, group_counts, grouped_stat
 from mantispy._core._reduce import get_matrix
-from mantispy._core.features import _TEXT_COLUMNS, annotation
+from mantispy._core.features import _TEXT_COLUMNS, IDENTITY_GROUPS, annotation
 from mantispy._core.frames import as_frame, categorize_metadata
 from mantispy._core.logging import get_logger
 from mantispy._core.schema import stamp
@@ -245,6 +246,36 @@ def link_edges(links: Mapping[str, Mapping[str, str]]) -> Sequence[tuple[str, st
     return sorted((child, parent, kind) for child, parents in links.items() for parent, kind in parents.items())
 
 
+class ChannelFilter:
+    """The features to leave out by channel: names or globs, gathered over a read which of them matched."""
+
+    def __init__(self, patterns: str | Sequence[str] = ()) -> None:
+        self.patterns = [patterns] if isinstance(patterns, str) else list(patterns)
+        self.matched: set[str] = set()
+
+    def apply(self, adata: AnnData) -> AnnData:
+        """`adata` without the features measured in a matching channel, alone or as one of a pair."""
+        if not self.patterns:
+            return adata
+        channels = as_frame(adata.var)["channel"]
+        dropped: set[str] = set()
+        for value in channels.dropna().unique():
+            hits = [p for p in self.patterns if any(fnmatchcase(name, p) for name in str(value).split("|"))]
+            self.matched.update(hits)
+            if hits:
+                dropped.add(value)
+        return adata[:, ~channels.isin(dropped).to_numpy()].copy() if dropped else adata
+
+    def check(self) -> None:
+        """Refuse a pattern no channel of the read matched.
+
+        Raises:
+            ValueError: A pattern matched no channel.
+        """
+        if unmatched := [pattern for pattern in self.patterns if pattern not in self.matched]:
+            raise ValueError(f"exclude_channels: no feature was measured in a channel matching {unmatched}")
+
+
 @dataclass
 class Omissions:
     """What a read left out, gathered over its objects and logged once, one warning line per kind."""
@@ -263,6 +294,8 @@ class Omissions:
     orphans: dict[str, list[int]] = field(default_factory=dict)
     #: Per compartment, how many roots have none.
     missing: dict[str, int] = field(default_factory=dict)
+    #: Whether a child rolled up held the ``score=`` column.
+    scored: bool = False
 
     def add_orphans(self, name: str, left_out: int, total: int) -> None:
         """Count `left_out` of `total` rows of `name` that link to no root."""
@@ -471,6 +504,62 @@ def _gather_column(column: pd.Series, rows: np.ndarray) -> np.ndarray:
     return taken
 
 
+def categorical_annotation(var: pd.DataFrame, variables: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """`var`, stacked from `variables`, with each text annotation one categorical holding the categories of all of them.
+
+    Concatenating categoricals with different categories degrades them to object.
+    """
+    for column in (c for c in [*_TEXT_COLUMNS, "aggregation", "parent"] if c in var):
+        known = [
+            v[column].cat.categories
+            for v in variables
+            if column in v and isinstance(v[column].dtype, pd.CategoricalDtype)
+        ]
+        categories = sorted(set().union(*known, var[column].dropna().unique()))
+        var[column] = pd.Categorical(var[column], categories=categories)
+    return var
+
+
+def _identity_columns(obs: pd.DataFrame, name: str) -> list[str]:
+    """The columns of a child's ``obs`` that name a value rather than measure one: text, and integer identity groups."""
+    identity = tuple(f"{name}_{group}_" for group in IDENTITY_GROUPS)
+    return [
+        column
+        for column in obs.columns
+        if column.startswith(f"{name}_")
+        and (
+            not pd.api.types.is_numeric_dtype(obs[column])
+            or (pd.api.types.is_integer_dtype(obs[column]) and column.startswith(identity))
+        )
+    ]
+
+
+def _unanimous(
+    values: pd.Series, codes: np.ndarray, n_root: int, score: np.ndarray | None = None
+) -> dict[str, np.ndarray]:
+    """Per root, the value all its children with one agree on, as text, or missing where they disagree or none has one.
+
+    With `score`, also the mean score of the children that made the call.
+    """
+    present = values.notna().to_numpy()
+    codes = codes[present]
+    value_codes, uniques = pd.factorize(values[present], sort=True)
+    first = np.full(n_root, -1)
+    # Reversed, so the first child of each root writes last.
+    first[codes[::-1]] = value_codes[::-1]
+    disagree = np.bincount(codes, weights=value_codes != first[codes], minlength=n_root) > 0
+    called = (first >= 0) & ~disagree
+    call = np.full(n_root, None, dtype=object)
+    call[called] = np.asarray(uniques.astype(str), dtype=object)[first[called]]
+    result = {"call": call}
+    if score is not None:
+        held = called[codes] & ~np.isnan(score[present])
+        sums = np.bincount(codes[held], weights=score[present][held], minlength=n_root)
+        held_counts = np.bincount(codes[held], minlength=n_root)
+        result["call_score"] = np.divide(sums, held_counts, out=np.full(n_root, np.nan), where=held_counts > 0)
+    return result
+
+
 def replaced_means(var: pd.DataFrame, stats: Sequence[str]) -> np.ndarray:
     """Where `var` holds CellProfiler's own ``<Parent>_Mean_<Child>_`` columns of a child rolled up with ``"mean"``, which the roll-up replaces."""
     if "mean" not in stats or "aggregation" not in var:
@@ -490,6 +579,8 @@ def combine(
     relations: Mapping[str, Mapping[str, str]] | None = None,
     strict: bool = False,
     omissions: Omissions | None = None,
+    score: str | None = None,
+    exclude: ChannelFilter | None = None,
 ) -> AnnData:
     """One table per `root` object: compartments and ancestors joined, and children rolled up with `func` when it is given.
 
@@ -505,6 +596,9 @@ def combine(
     for child, parents in (relations or {}).items():
         links.setdefault(child, {}).update(parents)
     skipped = set(carriers(links, {name: t.n_vars > 0 for name, t in tables.items()}))
+    # After the carriers are known: a child left without a feature still has a count.
+    if exclude is not None:
+        tables = {name: exclude.apply(table) for name, table in tables.items()}
     if root not in tables:
         raise ValueError(f"there is no {root!r} table; pass root= one of {candidate_roots(tables)}")
     edges = [
@@ -552,12 +646,23 @@ def combine(
         obs[column] = gathered.pop(column)
     obs = pd.concat([obs, pd.DataFrame(gathered, index=obs.index)], axis=1)
 
+    held = score is not None and any(score in tables[name].obs for name in children)
+    report.scored |= held
+    # A read of several exports checks once that any of them held it.
+    if score is not None and not held and omissions is None:
+        raise KeyError(f"score {score!r} is not a column of the objects rolled into {root}: {children}")
+    named: dict[str, Any] = {}
     for name in children:
         _, rows, *_ = state[name]
         table = tables[name]
         linked = rows >= 0
         report.add_orphans(name, int((~linked).sum()), table.n_obs)
         codes = rows[linked]
+        child_obs = as_frame(table.obs).loc[linked]
+        scores = child_obs[score].to_numpy(dtype=np.float64) if score in child_obs else None
+        for column in _identity_columns(child_obs, name):
+            for key, values in _unanimous(child_obs[column], codes, n_root, scores).items():
+                named[f"{column}_{key}"] = values
         if "count" in stats:
             blocks.append(group_counts(codes, n_root).astype(np.float64)[:, None])
             variables.append(
@@ -581,18 +686,11 @@ def combine(
             variables.append(var)
 
     keep = ~replaced_means(pd.concat(variables), stats)
-    var = pd.concat(variables).loc[keep]
-    for column in (c for c in [*_TEXT_COLUMNS, "aggregation", "parent"] if c in var):
-        # Concatenating categoricals with different categories degrades them to object; keep every table's categories.
-        known = [
-            v[column].cat.categories
-            for v in variables
-            if column in v and isinstance(v[column].dtype, pd.CategoricalDtype)
-        ]
-        categories = sorted(set().union(*known, var[column].dropna().unique()))
-        var[column] = pd.Categorical(var[column], categories=categories)
+    var = categorical_annotation(pd.concat(variables).loc[keep], variables)
     if var.index.has_duplicates:
         raise ValueError(f"the rolled-up columns repeat names: {sorted(set(var.index[var.index.duplicated()]))[:5]}")
+    if named:
+        obs = pd.concat([obs, pd.DataFrame(named, index=obs.index)], axis=1)
     X = np.hstack(blocks)[:, keep]
     result = ad.AnnData(X=X, obs=categorize_metadata(profile_obs(obs)), var=var)
     stamp(result, resolution="object")
