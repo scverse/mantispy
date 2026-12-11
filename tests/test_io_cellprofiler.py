@@ -802,7 +802,7 @@ def test_the_reader_passes_score_to_the_roll_up(periscope):
     np.testing.assert_array_equal(adata.obs[column].to_numpy(), expected.obs[column].to_numpy())
     assert adata.uns["mantispy"]["params"]["read_cellprofiler"]["score"] == score
     with pytest.raises(ValueError, match="pass func= as well"):
-        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", score=score)
+        mt.io.read_cellprofiler(EXPORTS / "periscope_site21", func=None, score=score)
 
 
 def test_a_score_that_is_no_childs_column_is_refused(periscope):
@@ -893,7 +893,7 @@ def test_several_exports_warn_once_for_the_read_and_name_the_possible_roots(tmp_
     """PERISCOPE reads 86 sites at once; each logged its own lines about the foci it left out."""
     sites = [_site(tmp_path, "s1", site=1), _site(tmp_path, "s2", site=2)]
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
-        mt.io.read_cellprofiler(sites)
+        mt.io.read_cellprofiler(sites, func=None)
     assert [record.getMessage() for record in caplog.records] == [
         "the rows of Cells in 4 of 4, Cytoplasm in 4 of 4, Nuclei in 4 of 4, Nucleoli in 4 of 4, NucleoliChildObjects "
         "in 4 of 4 image(s) differ from the image table's Count_ columns, as in an export that was cut or did not "
