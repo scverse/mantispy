@@ -706,9 +706,15 @@ def test_a_missing_value_of_a_child_is_skipped(beginner):
     )
 
 
+def test_children_are_rolled_in_by_default():
+    adata = mt.io.read_cellprofiler(EXPORTS / "beginner")
+    assert "Nucleoli_count" in adata.var_names
+    assert any(name.startswith("Nucleoli_") and name.endswith("_mean") for name in adata.var_names)
+
+
 def test_without_aggregate_children_are_named_in_one_line(caplog):
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
-        adata = mt.io.read_cellprofiler(EXPORTS / "beginner")
+        adata = mt.io.read_cellprofiler(EXPORTS / "beginner", func=None)
     assert (
         "['Nucleoli'], of which one Cells can have several; pass func= (for example func=('count', 'mean'))"
         in caplog.text

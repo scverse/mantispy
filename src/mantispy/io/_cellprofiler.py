@@ -630,6 +630,10 @@ def _gallery_sites(source: Path) -> list[Path]:
     return sites
 
 
+# The default of read_cellprofiler's func=, which an ExportForSpatialData export, already joined, does not take.
+_DEFAULT_FUNC = ("count", "mean")
+
+
 def _spatial_profile(
     path: Path,
     *,
@@ -680,7 +684,7 @@ def read_cellprofiler(
     path: str | Path | Sequence[str | Path],
     *,
     root: str | None = None,
-    func: str | Sequence[str] | None = None,
+    func: str | Sequence[str] | None = _DEFAULT_FUNC,
     platemap: str | Path | pd.DataFrame | None = None,
     index_columns: Sequence[str] | None = None,
     channels: Sequence[str] | None = None,
@@ -699,7 +703,7 @@ def read_cellprofiler(
     It can also be a Cell Painting Gallery source of one plate, whose per-site ``ExportToSpreadsheet`` directories under ``workspace/analysis`` are read as a list of exports, without loading an image.
     Or it can be one plate of an ``ExportForSpatialData`` run, which needs the ``images`` extra: the profile is then the cell table :func:`read_cellprofiler_spatialdata` reads, already joined, so `root` is ``"Cells"`` and `func` is not taken.
     The compartments of `root` (the objects one to one with it, such as the cytoplasm and nucleus of a cell) and its ancestors are joined onto it.
-    Objects of which a root has several, such as the nucleoli of a nucleus, are rolled into it by :func:`~mantispy.tl.aggregate_objects` when `func` is given.
+    Objects of which a root has several, such as the nucleoli of a nucleus, are rolled into it by :func:`~mantispy.tl.aggregate_objects` with `func`, and left out with one warning naming them when `func` is None.
     Every other object, and one with a link nothing explains unless it is `root`, is left out with one warning naming it.
 
     Several exports, such as the one directory per site a pooled screen writes, are read one at a time and stacked.
@@ -713,6 +717,7 @@ def read_cellprofiler(
             Left out, an export of image measurements only gives one row per image.
             :func:`validate_links` reads ``root=None`` as no root instead, and checks each link on its own.
         func: The statistics to roll the objects a root has several of into it with, from ``"count"``, ``"mean"``, ``"median"`` and ``"std"``.
+            None leaves those objects out.
         platemap: A table, or a path to one, with a ``Metadata_Well`` column and optionally ``Metadata_Plate``, left-joined onto ``obs``.
         index_columns: ``obs`` columns joined with ``:`` into the observation index.
             Without them the index is the row number, after the directory name and ``:`` when `path` is a list.
@@ -743,11 +748,9 @@ def read_cellprofiler(
     Examples:
         >>> import mantispy as mt
         >>> cells = mt.io.read_cellprofiler("analysis/", platemap="platemap.csv")  # doctest: +SKIP
-        >>> cells = mt.io.read_cellprofiler("analysis/", func=("count", "mean"))  # doctest: +SKIP
+        >>> cells = mt.io.read_cellprofiler("analysis/", func=None)  # doctest: +SKIP
         >>> sites = sorted(Path("analysis").glob("CP257A-Well1-*"))  # doctest: +SKIP
-        >>> cells = mt.io.read_cellprofiler(
-        ...     sites, func=("count", "mean"), skip_non_exports=True, out="well1.h5ad"
-        ... )  # doctest: +SKIP
+        >>> cells = mt.io.read_cellprofiler(sites, skip_non_exports=True, out="well1.h5ad")  # doctest: +SKIP
     """
     from mantispy.io._cp_directories import read_directories
 
@@ -780,6 +783,7 @@ def read_cellprofiler(
             path = _gallery_sites(Path(path))
         elif layout == "spatialdata" and out is None:
             unsupported = {"strict": strict, "relations": relations, "files": files}
+            stats = params["func"] = None if func is _DEFAULT_FUNC else stats
             spatial = _spatial_profile(
                 Path(path), root=name, func=stats, channels=channels, sentinels=sentinels, unsupported=unsupported
             )
