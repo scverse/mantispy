@@ -468,6 +468,9 @@ def test_a_gene_whose_guide_nulls_are_too_fine_to_hold_is_left_nan(caplog):
     with caplog.at_level(logging.WARNING, logger="scverse.mantispy"):
         mt.tl.bootstrap_features(adata, method="median", median="midpoint")
     assert "1 gene-feature p-value(s) are left NaN" in caplog.text
+    # What a user needs to read a call set with gaps: the pairs are not called, and memory is not the limit.
+    assert "are never called" in caplog.text
+    assert "more memory does not help" in caplog.text
     assert np.isnan(adata.uns["mantispy"]["bootstrap"]["pvalue"]).all()
     assert np.isfinite(adata.uns["mantispy"]["bootstrap_guides"]["pvalue"]).all()
     caplog.clear()

@@ -1587,8 +1587,9 @@ def _gene_pvalues_of(
         )
     if unresolved.any():
         get_logger().warning(
-            "bootstrap_features: %d gene-feature p-value(s) are left NaN: a gene whose median can fall between two "
-            "of its guides needs their nulls' distinct medians, and a guide null had too many to hold",
+            "bootstrap_features: %d gene-feature p-value(s) are left NaN and are never called: a gene whose median "
+            "can fall between two of its guides needs their nulls' distinct medians, and a guide null has more than "
+            "a fixed limit, so more memory does not help; the default method leaves none out for this",
             int(unresolved.sum()),
         )
     return gene_p
@@ -1683,7 +1684,8 @@ def bootstrap_features(
         A null median equal to the observed one counts half, so a feature where most cells share one value, such as a count that is mostly zero, is not called because its median cannot move; Brieflow counts such ties as below.
         Medians skip missing values, and each feature is tested on the cells that measure it: a guide's null picks a control guide in proportion to the cells it measures in the feature and draws as many of those as the tested guide measures, and a guide that measures none leaves its gene's test.
         A feature whose observed median is missing, or that no control cell measures, is left ``NaN``.
-        Under ``method="median", median="midpoint"``, so is a gene whose median can fall between two of its guides when a guide null has more distinct medians than can be held, with a warning; this takes thousands of cells in every control guide against guides of a few.
+        Under ``method="median", median="midpoint"``, so is a gene whose median can fall between two of its guides when a guide null has more distinct medians than a fixed limit, which a larger machine does not raise, with a warning.
+        On a screen of many cells this is not rare, and the missing pairs are not a random subset: they are never called, the q-values of the rest correct over fewer tests, and the small p-values are the likeliest to be missing.
 
         The null resamples a control guide's own cells, so it carries that sample's error on top of the spread between control guides, while a tested guide carries only its own.
         The test therefore runs conservative when guides barely differ from one another, and near the nominal rate when they differ by more than the error of a guide's median.
