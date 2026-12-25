@@ -72,7 +72,7 @@ def test_gate_is_dynamic_with_backend_env_var(monkeypatch):
     assert _common.interactive_available() is False
     monkeypatch.delenv("MANTISPY_PLOTTING_BACKEND", raising=False)
     assert _common.interactive_available() is True
-    
+
 
 def test_gate_is_true_in_a_notebook_with_plotly(monkeypatch):
     pytest.importorskip("plotly")
