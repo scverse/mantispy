@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from functools import cache
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, cast
 
@@ -105,7 +104,6 @@ def table(adata: AnnData, key: str, produced_by: str, when_empty: str | None = N
     return frame
 
 
-@cache
 def interactive_available() -> bool:
     """Whether an interactive plotly twin can be shown in the current runtime.
 
