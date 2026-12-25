@@ -32,19 +32,6 @@ class _Capture:
 
 
 @pytest.fixture(autouse=True)
-def _clear_gate_cache():
-    try:
-        _common.interactive_available.cache_clear()
-    except AttributeError:
-        pass
-    yield
-    try:
-        _common.interactive_available.cache_clear()
-    except AttributeError:
-        pass
-
-
-@pytest.fixture(autouse=True)
 def _close_figures():
     yield
     plt.close("all")
@@ -72,6 +59,20 @@ def test_gate_is_false_when_the_backend_is_forced_static(monkeypatch):
     monkeypatch.setenv("MANTISPY_PLOTTING_BACKEND", "static")
     assert _common.interactive_available() is False
 
+
+def test_gate_is_dynamic_with_backend_env_var(monkeypatch):
+    pytest.importorskip("plotly")
+    import IPython
+
+    monkeypatch.setattr(_common, "find_spec", lambda name: object())
+    monkeypatch.setattr(IPython, "get_ipython", lambda: _fake_shell("ZMQInteractiveShell"))
+    monkeypatch.delenv("MANTISPY_PLOTTING_BACKEND", raising=False)
+    assert _common.interactive_available() is True
+    monkeypatch.setenv("MANTISPY_PLOTTING_BACKEND", "static")
+    assert _common.interactive_available() is False
+    monkeypatch.delenv("MANTISPY_PLOTTING_BACKEND", raising=False)
+    assert _common.interactive_available() is True
+    
 
 def test_gate_is_true_in_a_notebook_with_plotly(monkeypatch):
     pytest.importorskip("plotly")
